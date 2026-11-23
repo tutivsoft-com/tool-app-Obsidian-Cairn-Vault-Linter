@@ -4,7 +4,7 @@ Inspect vault hygiene and apply supported repairs with recovery records.
 
 ## Use
 
-Install or update the plugin through Obsidian Community plugins, enable it, and open its settings. Use the existing plugin commands for the selected note, text or files. Existing preferences and local recovery records are retained.
+Install or update the plugin through Obsidian Community plugins, then enable it. Open the Cairn view from the ribbon or run **Scan full vault**, **Scan current note**, **Scan current folder**, or **Scan changed notes (incremental)** from the command palette. Review proposed repairs in the report before applying them. Existing preferences and local recovery records are retained.
 
 ## Account and billing
 
@@ -20,12 +20,12 @@ Account requests send authentication and billing information to Constance. Passw
 
 Uncertain older billing records are retained and are never replayed as new v2 charges. Connect the original account and contact support if an earlier operation needs recovery.
 
-## Version 3.4.80
+## Community release 3.4.80
 
-Fix vault scanning, link resolution, and duplicate repair. Preserve repair labels.
+This release fixes vault scanning, link resolution, and duplicate repair and preserves repair labels.
 
-Requires Obsidian 1.5.0 or later. [GitHub releases](https://github.com/tutivsoft-com/tool-app-Obsidian-Cairn-Vault-Linter/releases).
+Requires Obsidian 1.5.0 or later. [Release 3.4.80 on GitHub](https://github.com/tutivsoft-com/tool-app-Obsidian-Cairn-Vault-Linter/releases/tag/3.4.80).
 
 ## Support
 
-Use the plugin's Help or Open documentation command and the support links in its manifest. For a billing problem, retain the original purchase or operation identity and use the account portal. Do not share passwords or session tokens.
+Select **Open Help** in the plugin settings or run **Open documentation** from the command palette. Use **Copy diagnostic log** to include recent plugin events when reporting a problem. For a billing problem, retain the original purchase or operation identity and use the account portal. Do not share passwords or session tokens.
