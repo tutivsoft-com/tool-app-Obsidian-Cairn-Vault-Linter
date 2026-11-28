@@ -20,6 +20,10 @@ Account requests send authentication and billing information to Constance. Passw
 
 Uncertain older billing records are retained and are never replayed as new v2 charges. Connect the original account and contact support if an earlier operation needs recovery.
 
+## Release 3.4.82
+
+Improves scan and report controls, resolves attachment links more reliably, and recovers incremental scans after interruptions. [Release on GitHub](https://github.com/tutivsoft-com/tool-app-Obsidian-Cairn-Vault-Linter/releases/tag/3.4.82).
+
 ## Version 3.4.80
 
 Fix vault scanning, link resolution, and duplicate repair. Preserve repair labels.
