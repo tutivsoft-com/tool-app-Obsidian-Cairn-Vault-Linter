@@ -17,12 +17,12 @@ import {
   TFolder,
   WorkspaceLeaf
 } from "obsidian";
-import { applyIgnoredFindings, findingCounts, ignoreRuleMatches, scanSettingsKey, scanVault, sourceFolder, type VaultReader } from "./core";
+import { applyIgnoredFindings, findingCounts, ignoreRuleMatches, isHidden, isIgnoredPath, scanSettingsKey, scanVault, sourceFolder, type VaultReader } from "./core";
 import { applyTextRepairs, canRollback } from "./repair";
 import { prepareRepairJournal } from "./journal";
 import { initializeBilling, hasWritableRepairPlans, pollCheckout, reserveRepairBatch, syncBalance } from "./billing";
 import { addBillingAccountSettings } from "./constance-account";
-import type { CairnSettings, Finding, FindingType, RepairJournal, RepairProposal, ScanError, ScanProgress, ScanResult, Severity } from "./types";
+import type { CairnSettings, Finding, FindingType, RepairJournal, RepairProposal, ScanError, ScanProgress, ScanResult, Severity, VaultFileRecord } from "./types";
 import { DEFAULT_CHECKS, DEFAULT_SETTINGS } from "./types";
 import { PluginSupport } from "./plugin-support";
 import { registerSidebarIcon } from "./sidebar-icon";
@@ -204,18 +204,56 @@ try {
     const getFiles = () => this.app.vault.getFiles().map((file) => ({ path: file.path, basename: file.basename, extension: file.extension, mtime: file.stat.mtime, size: file.stat.size }));
     return {
       getFiles,
+      getHiddenFiles: (settings, signal) => this.hiddenVaultFiles(settings, signal),
       resolveWikiPath: (target, sourcePath) => this.app.metadataCache.getFirstLinkpathDest(target, sourcePath)?.path,
       read: async (record) => {
 const diagnosticEnd5 = diagnostics?.start?.("main.background.7408") ?? (() => {});
 try {
 
         const file = this.app.vault.getAbstractFileByPath(record.path);
-        if (!(file instanceof TFile)) throw new Error("File is no longer available");
-        const content=await this.app.vault.read(file);this.sourceFiles.set(file.path,file);this.scannedSources.set(file.path,content);return await (content);
+        if (file instanceof TFile) {
+          const content = await this.app.vault.read(file);
+          this.sourceFiles.set(file.path, file);
+          this.scannedSources.set(file.path, content);
+          return content;
+        }
+        if (isHidden(record.path)) return this.app.vault.adapter.read(record.path);
+        throw new Error("File is no longer available");
 
 } catch (diagnosticError5) { diagnostics?.failure?.("main.background.7408", diagnosticError5); throw diagnosticError5; } finally { diagnosticEnd5(); }
 }
     };
+  }
+
+  private async hiddenVaultFiles(settings: CairnSettings, signal?: AbortSignal): Promise<VaultFileRecord[]> {
+    const { adapter, configDir } = this.app.vault;
+    const folders = [...new Set(["/", ...this.app.vault.getAllLoadedFiles()
+      .filter((file): file is TFolder => file instanceof TFolder)
+      .map(folder => folder.path)])];
+    const visited = new Set(folders);
+    const files: VaultFileRecord[] = [];
+    for (const folder of folders) {
+      if (signal?.aborted) break;
+      if (folder === configDir || folder.startsWith(configDir + "/") || isIgnoredPath(folder, settings)) continue;
+      const listed = await adapter.list(folder);
+      for (const child of listed.folders) {
+        if (!isHidden(child) || visited.has(child)) continue;
+        visited.add(child);
+        folders.push(child);
+      }
+      for (const path of listed.files) {
+        if (signal?.aborted) break;
+        if (!isHidden(path) || isIgnoredPath(path, settings) || this.app.vault.getAbstractFileByPath(path)) continue;
+        const stat = await adapter.stat(path);
+        if (stat?.type !== "file") continue;
+        const filename = path.slice(path.lastIndexOf("/") + 1);
+        const extensionAt = filename.lastIndexOf(".");
+        const extension = extensionAt > 0 ? filename.slice(extensionAt + 1) : "";
+        const basename = extension ? filename.slice(0, extensionAt) : filename;
+        files.push({ path, basename, extension, mtime: stat.mtime, size: stat.size });
+      }
+    }
+    return files;
   }
 
   async openDashboard(inTab = false): Promise<void> {
@@ -265,15 +303,15 @@ try {
     const file = this.scanFile();
     const folder = file?.parent;
     if (checking) return !!folder;
-    if (folder) void diagnostics.guard("main.background_12", () => (this.runScan(this.app.vault.getMarkdownFiles().filter((candidate) => !folder.parent || candidate.path === folder.path || candidate.path.startsWith(`${folder.path}/`)).map((candidate) => candidate.path))));
+    if (folder) void diagnostics.guard("main.background_12", () => (this.runScan(this.app.vault.getMarkdownFiles().filter((candidate) => !folder.parent || candidate.path === folder.path || candidate.path.startsWith(`${folder.path}/`)).map((candidate) => candidate.path), false, [folder.path])));
     else new Notice("Open a Markdown note first to scan its folder.");
     return true;
   }
 
-  private addScanMenuItem(menu: Menu, paths: string[], title: string): void {
-    if (!paths.length) return;
+  private addScanMenuItem(menu: Menu, paths: string[], title: string, folders: readonly string[] = []): void {
+    if (!paths.length && !(this.settings.scanHiddenFiles && folders.length)) return;
     menu.addItem((item) => item.setTitle(title).onClick(() => {
-return diagnostics.guard("main.control_13", () => { const diagnosticAction8 = () => (void diagnostics.guard("main.background_14", () => (this.runScan(paths)))); return diagnostics?.run ? diagnostics.run("control.9178.onClick", diagnosticAction8) : diagnosticAction8();
+return diagnostics.guard("main.control_13", () => { const diagnosticAction8 = () => (void diagnostics.guard("main.background_14", () => (this.runScan(paths, false, folders)))); return diagnostics?.run ? diagnostics.run("control.9178.onClick", diagnosticAction8) : diagnosticAction8();
 });
 }));
   }
@@ -285,17 +323,19 @@ return diagnostics.guard("main.control_13", () => { const diagnosticAction8 = ()
     }
     if (file instanceof TFolder) {
       const paths = selectedFiles([file], markdownFile).map(note => note.path);
-      this.addScanMenuItem(menu, paths, "Cairn: Scan this folder");
+      this.addScanMenuItem(menu, paths, "Cairn: Scan this folder", [file.path]);
     }
   }
 
   private addFilesMenuItems(menu: Menu, selected: TAbstractFile[]): void {
     const paths = new Set(selectedFiles(selected, markdownFile).map(file => file.path));
 
-    this.addScanMenuItem(menu, [...paths], `Cairn: Scan ${paths.size} selected note${paths.size === 1 ? "" : "s"}`);
+    const folders = selected.filter((file): file is TFolder => file instanceof TFolder).map(folder => folder.path);
+    const title = this.settings.scanHiddenFiles && folders.length ? "Cairn: Scan selected notes" : `Cairn: Scan ${paths.size} selected note${paths.size === 1 ? "" : "s"}`;
+    this.addScanMenuItem(menu, [...paths], title, folders);
   }
 
-  async runScan(scopePaths?: string[], incremental = false): Promise<void> {
+  async runScan(scopePaths?: string[], incremental = false, scopeFolders: readonly string[] = []): Promise<void> {
 const diagnosticEnd9 = diagnostics?.start?.("main.runScan") ?? (() => {});
 try {
 
@@ -314,7 +354,7 @@ try {
     const view = this.getView();
     view?.setProgress({ phase: "indexing", currentPath: "", scanned: 0, total: 0, findings: 0 });
     try {
-      const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view?.setProgress(progress), this.lastFindings, this.reportNeedsScan ? undefined : this.lastScan);
+      const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view?.setProgress(progress), this.lastFindings, this.reportNeedsScan ? undefined : this.lastScan, scopeFolders);
       if (result.cancelled) {
         new Notice(`Cairn scan cancelled after ${result.filesScanned} file(s).`);
         return;
@@ -401,6 +441,10 @@ try {
   async openFinding(finding: Finding): Promise<void> {
     const file = this.app.vault.getAbstractFileByPath(finding.sourcePath) || this.sourceFiles.get(finding.sourcePath);
     if (!(file instanceof TFile) || this.app.vault.getAbstractFileByPath(file.path) !== file) {
+      if (isHidden(finding.sourcePath) && await this.app.vault.adapter.exists(finding.sourcePath)) {
+        new Notice("Obsidian does not open " + finding.sourcePath + " as a note. Its findings are available in this report.");
+        return;
+      }
       new Notice(`The note ${finding.sourcePath} is missing. Run a new scan to locate current findings.`);
       return;
     }
@@ -652,7 +696,7 @@ class CairnView extends ItemView {
   private progress: ScanProgress | null = null;
   private typeFilter = "all";
   private severityFilter = "all";
-  private folderFilter = "all";
+  private folderFilter = "";
   private stateFilter = "unresolved";
   private scanScope = "vault";
   private filtersOpen = false;
@@ -745,7 +789,10 @@ const diagnosticAction22 = () => {
     const recovery = root.createDiv({ cls: "cairn-recovery" });
     this.button(recovery, "Undo last repair", () => void this.plugin.rollbackLastRepair());
     if (this.plugin.lastFindings.length || this.plugin.lastErrors.length) this.renderResults(root);
-    else root.createEl("p", { text: this.plugin.lastScan ? "No findings in the checked scope." : "Run a scan to see grouped findings and safe repair options." }).addClass("cairn-empty");
+    else {
+      if (this.plugin.lastScan) this.renderExportButton(recovery);
+      root.createEl("p", { text: this.plugin.lastScan ? "No findings in the checked scope." : "Run a scan to see grouped findings and safe repair options." }).addClass("cairn-empty");
+    }
     root.createEl("small", { text: `Cairn Vault Linter ${this.plugin.manifest.version}` });
     root.scrollTop = scrollTop;
 
@@ -767,6 +814,8 @@ const diagnosticAction23 = () => {
   private renderResults(root: HTMLElement): void {
 const diagnosticAction24 = () => {
 
+    const folders = this.findingFolders();
+    if (!folders.includes(this.folderFilter)) this.folderFilter = "";
     const findings = this.filteredFindings();
     const filterDetails = root.createEl("details", { cls: "cairn-filter-details" });
     filterDetails.open = this.filtersOpen;
@@ -775,13 +824,12 @@ const diagnosticAction24 = () => {
     const toolbar = filterDetails.createDiv({ cls: "cairn-filters" });
     this.select(toolbar, "Finding type", this.typeFilter, ["all", ...Object.keys(FINDING_LABELS)], (value) => { this.typeFilter = value; this.render(); });
     this.select(toolbar, "Severity", this.severityFilter, ["all", "high", "medium", "low", "info"], (value) => { this.severityFilter = value; this.render(); });
-    const folders = [...new Set(this.plugin.lastFindings.map((finding) => finding.sourcePath.split("/").slice(0, -1).join("/") || "/"))].sort();
-    this.select(toolbar, "Folder", this.folderFilter, ["all", ...folders], (value) => { this.folderFilter = value; this.render(); });
+    this.select(toolbar, "Folder", this.folderFilter, ["", ...folders], (value) => { this.folderFilter = value; this.render(); }, (value) => value || "All folders");
     this.select(toolbar, "State", this.stateFilter, ["all", "unresolved", "ignored"], (value) => { this.stateFilter = value; this.render(); });
-    const repairable = findings.filter(finding => finding.repair && !finding.ignored);
+    const repairable = findings.filter(finding => this.hasRepair(finding));
     const actions = root.createDiv({ cls: "cairn-actions" });
     if (repairable.length) this.button(actions, `Review ${repairable.length} repair${repairable.length === 1 ? "" : "s"}`, () => void this.plugin.reviewRepairs(findings), true, !this.plugin.reportIsStale());
-    this.button(actions, "Export report", () => void this.plugin.exportReport(this.plugin.settings.defaultReportFormat));
+    this.renderExportButton(actions);
     const suggestions = root.createEl("details", { cls: "cairn-suggestions" });
     const optionalCount = findings.filter(finding => finding.type === "duplicate-link").length;
     suggestions.hidden = optionalCount === 0;
@@ -813,8 +861,21 @@ const diagnosticAction24 = () => {
 }; return diagnostics?.run ? diagnostics.run("main.renderResults", diagnosticAction24) : diagnosticAction24();
 }
 
+  private findingFolders(): string[] {
+    return [...new Set(this.plugin.lastFindings.map(finding => sourceFolder(finding.sourcePath) || "/"))].sort();
+  }
+
+  private renderExportButton(parent: HTMLElement): void {
+    this.button(parent, "Export report", () => void this.plugin.exportReport(this.plugin.settings.defaultReportFormat));
+  }
+
+  private hasRepair(finding: Finding): boolean {
+    return !!finding.repair && !finding.ignored &&
+      (!isHidden(finding.sourcePath) || this.app.vault.getAbstractFileByPath(finding.sourcePath) instanceof TFile);
+  }
+
   private filteredFindings(): Finding[] {
-    return this.plugin.lastFindings.filter((finding) => (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (this.folderFilter === "all" || (finding.sourcePath.split("/").slice(0, -1).join("/") || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
+    return this.plugin.lastFindings.filter((finding) => (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (!this.folderFilter || (sourceFolder(finding.sourcePath) || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
   }
 
   private renderFinding(parent: HTMLElement, finding: Finding): void {
@@ -836,7 +897,7 @@ const diagnosticAction25 = () => {
     }
     const buttons = card.createDiv({ cls: "cairn-finding-actions" });
     this.button(buttons, "Open note", () => void this.plugin.openFinding(finding));
-    if (finding.repair && !finding.ignored && !this.plugin.reportIsStale()) this.button(buttons, "Review repair", () => void diagnostics.guard("main.background_29", () => (this.plugin.reviewRepairs([finding]))), true);
+    if (this.hasRepair(finding) && !this.plugin.reportIsStale()) this.button(buttons, "Review repair", () => void diagnostics.guard("main.background_29", () => (this.plugin.reviewRepairs([finding]))), true);
     if (finding.ignored) this.button(buttons, "Restore finding", () => void this.plugin.restoreFinding(finding));
     else this.button(buttons, "Ignore...", () => void diagnostics.guard("main.background_30", () => (this.plugin.ignoreFinding(finding))));
 
@@ -850,13 +911,13 @@ const diagnosticAction25 = () => {
     item.createEl("small", { text: hint });
   }
 
-  private select(parent: HTMLElement, label: string, value: string, options: string[], onChange: (value: string) => void): void {
+  private select(parent: HTMLElement, label: string, value: string, options: string[], onChange: (value: string) => void, optionLabel?: (value: string) => string): void {
     const wrapper = parent.createDiv({ cls: "cairn-filter" });
     const id = `cairn-${label.toLowerCase().replace(/\s+/g, "-")}`;
     const labelEl = wrapper.createEl("label", { text: label, attr: { for: id } });
     labelEl.addClass("cairn-filter-label");
     const select = wrapper.createEl("select", { attr: { id } });
-    options.forEach((option) => select.createEl("option", { text: ({ vault: "Full vault", note: "Current note", folder: "Current folder", changed: "Changed notes" } as Record<string, string>)[option] || (option === "all" ? "All" : FINDING_LABELS[option as FindingType] || SEVERITY_LABELS[option as Severity] || option), value: option }));
+    options.forEach((option) => select.createEl("option", { text: optionLabel?.(option) ?? (({ vault: "Full vault", note: "Current note", folder: "Current folder", changed: "Changed notes" } as Record<string, string>)[option] || (option === "all" ? "All" : FINDING_LABELS[option as FindingType] || SEVERITY_LABELS[option as Severity] || option)), value: option }));
     select.value = value;
     select.onchange = diagnostics.wrap("main.filter_changed", () => onChange(select.value));
   }
@@ -1112,7 +1173,7 @@ if (advanced) (Object.keys(DEFAULT_CHECKS) as FindingType[]).forEach((type) => n
 return diagnostics.guard("main.control_49", async () => {
 const diagnosticEnd64 = diagnostics?.start?.("control.40380.onChange") ?? (() => {});
 try {
- this.plugin.settings.checks[type] = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.checks[type] = value; await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError64) { diagnostics?.failure?.("control.40380.onChange", diagnosticError64); throw diagnosticError64; } finally { diagnosticEnd64(); }
 
 });
@@ -1124,7 +1185,7 @@ new Setting(containerEl).setName("Ignored folders").setDesc("One vault-relative 
 return diagnostics.guard("main.control_50", async () => {
 const diagnosticEnd65 = diagnostics?.start?.("control.ignored_folders.onChange") ?? (() => {});
 try {
- this.plugin.settings.ignoredFolders = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.ignoredFolders = value; await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError65) { diagnostics?.failure?.("control.ignored_folders.onChange", diagnosticError65); throw diagnosticError65; } finally { diagnosticEnd65(); }
 
 });
@@ -1136,7 +1197,7 @@ if (advanced) new Setting(containerEl).setName("Ignored file patterns").setDesc(
 return diagnostics.guard("main.control_51", async () => {
 const diagnosticEnd66 = diagnostics?.start?.("control.ignored_file_patterns.onChange") ?? (() => {});
 try {
- this.plugin.settings.ignoredPatterns = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.ignoredPatterns = value; await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError66) { diagnostics?.failure?.("control.ignored_file_patterns.onChange", diagnosticError66); throw diagnosticError66; } finally { diagnosticEnd66(); }
 
 });
@@ -1148,7 +1209,7 @@ if (advanced) new Setting(containerEl).setName("Scan hidden files").setDesc("Inc
 return diagnostics.guard("main.control_52", async () => {
 const diagnosticEnd67 = diagnostics?.start?.("control.scan_hidden_files.onChange") ?? (() => {});
 try {
- this.plugin.settings.scanHiddenFiles = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.scanHiddenFiles = value; await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError67) { diagnostics?.failure?.("control.scan_hidden_files.onChange", diagnosticError67); throw diagnosticError67; } finally { diagnosticEnd67(); }
 
 });
@@ -1160,7 +1221,7 @@ if (advanced) new Setting(containerEl).setName("Scan non-Markdown files").setDes
 return diagnostics.guard("main.control_53", async () => {
 const diagnosticEnd68 = diagnostics?.start?.("control.scan_non_markdown_files.onChange") ?? (() => {});
 try {
- this.plugin.settings.scanNonMarkdownFiles = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.scanNonMarkdownFiles = value; await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError68) { diagnostics?.failure?.("control.scan_non_markdown_files.onChange", diagnosticError68); throw diagnosticError68; } finally { diagnosticEnd68(); }
 
 });
@@ -1172,7 +1233,7 @@ if (advanced) new Setting(containerEl).setName("Nearly empty maximum characters"
 return diagnostics.guard("main.control_54", async () => {
 const diagnosticEnd69 = diagnostics?.start?.("control.nearly_empty_maximum_characters.onChange") ?? (() => {});
 try {
- this.plugin.settings.emptyStubMaxCharacters = Number(value); await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.emptyStubMaxCharacters = Number(value); await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError69) { diagnostics?.failure?.("control.nearly_empty_maximum_characters.onChange", diagnosticError69); throw diagnosticError69; } finally { diagnosticEnd69(); }
 
 });
@@ -1184,7 +1245,7 @@ if (advanced) new Setting(containerEl).setName("Nearly empty maximum meaningful 
 return diagnostics.guard("main.control_55", async () => {
 const diagnosticEnd70 = diagnostics?.start?.("control.nearly_empty_maximum_meaningful_lines.onChange") ?? (() => {});
 try {
- this.plugin.settings.emptyStubMaxMeaningfulLines = Number(value); await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.emptyStubMaxMeaningfulLines = Number(value); await this.plugin.saveData(this.plugin.settings); await this.plugin.refreshDashboard();
 } catch (diagnosticError70) { diagnostics?.failure?.("control.nearly_empty_maximum_meaningful_lines.onChange", diagnosticError70); throw diagnosticError70; } finally { diagnosticEnd70(); }
 
 });

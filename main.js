@@ -2594,25 +2594,28 @@ function ignoreRuleMatches(finding, item) {
   if (item.scope === "source") return item.key === finding.sourcePath;
   return item.key === "/" ? !finding.sourcePath.includes("/") : finding.sourcePath === item.key || finding.sourcePath.startsWith(`${item.key}/`);
 }
-function scanVault(reader, settings, scopePaths, incremental = false, signal, onProgress, previousFindings = [], baseline) {
+function scanVault(reader, settings, scopePaths, incremental = false, signal, onProgress, previousFindings = [], baseline, scopeFolders = []) {
   const started = Date.now();
   settings = { ...settings, checks: { ...settings.checks }, ignoredFindings: [...settings.ignoredFindings] };
   return (async () => {
-    var _a;
-    const allFiles = reader.getFiles().filter((file) => !isIgnoredPath(file.path, settings) && (settings.scanHiddenFiles || !isHidden(file.path)));
+    var _a, _b;
+    const files = reader.getFiles();
+    const hidden = settings.scanHiddenFiles ? await ((_a = reader.getHiddenFiles) == null ? void 0 : _a.call(reader, settings, signal)) : void 0;
+    const visibleFiles = hidden ? [...files, ...hidden] : files.filter((file) => settings.scanHiddenFiles || !isHidden(file.path));
+    const allFiles = visibleFiles.filter((file) => !isIgnoredPath(file.path, settings));
     const scanFiles = allFiles.filter((file) => settings.scanNonMarkdownFiles || file.extension.toLowerCase() === "md");
-    const selected = scopePaths !== void 0 ? scanFiles.filter((file) => scopePaths.includes(file.path)) : scanFiles;
+    const selected = scopePaths === void 0 ? scanFiles : scanFiles.filter((file) => scopePaths.includes(file.path) || isHidden(file.path) && scopeFolders.some((folder) => folder === "/" || file.path.startsWith(folder + "/")));
     const selectedPaths = new Set(selected.map((file) => file.path));
     const errors = [];
     const signatures = {};
-    allFiles.forEach((file) => signatures[file.path] = fileSignature(file));
     const noteFiles = allFiles.filter((file) => file.extension.toLowerCase() === "md");
+    const targetFiles = [...noteFiles, ...visibleFiles.filter((file) => file.extension.toLowerCase() !== "md")];
+    targetFiles.forEach((file) => signatures[file.path] = fileSignature(file));
     const reports = /* @__PURE__ */ new Set();
     const byPath = /* @__PURE__ */ new Map();
     const byBasename = /* @__PURE__ */ new Map();
     const byAlias = /* @__PURE__ */ new Map();
     const settingsKey = scanSettingsKey(settings);
-    const changedOnly = incremental && scopePaths === void 0 && ((_a = baseline == null ? void 0 : baseline.scope) == null ? void 0 : _a.kind) === "vault" && baseline.settingsKey === settingsKey && !!baseline.dependencySignatures && !baseline.errors.length;
     const scope = { kind: scopePaths === void 0 ? "vault" : "selection", paths: selected.map((file) => file.path).sort() };
     const comparisonKey = JSON.stringify([scope.kind, scope.kind === "selection" ? scope.paths : [], settingsKey, settings.ignoredFindings]);
     let scanned = 0;
@@ -2636,23 +2639,23 @@ function scanVault(reader, settings, scopePaths, incremental = false, signal, on
       }
       await Promise.resolve();
     }
-    const readableFiles = new Map(allFiles.map((file) => [normalizePath(file.path), file]));
+    const targetsByPath = new Map(targetFiles.map((file) => [normalizePath(file.path), file]));
     const incoming = /* @__PURE__ */ new Map();
     const linkTargets = /* @__PURE__ */ new Map();
     byPath.forEach((note) => note.outgoing.forEach((link) => {
-      var _a2, _b;
+      var _a2, _b2;
       if (EXTERNAL_TARGET.test(link.path)) return;
       let target;
       if (link.kind === "wiki") {
         const nativePath = link.path && ((_a2 = reader.resolveWikiPath) == null ? void 0 : _a2.call(reader, link.path, note.file.path));
-        target = (nativePath ? readableFiles.get(normalizePath(nativePath)) : void 0) || ((_b = resolveNote(link.path, note.file, byPath, byBasename, byAlias)) == null ? void 0 : _b.file) || resolveAnyFile(link.path, note.file, readableFiles);
+        target = (nativePath ? targetsByPath.get(normalizePath(nativePath)) : void 0) || ((_b2 = resolveNote(link.path, note.file, byPath, byBasename, byAlias)) == null ? void 0 : _b2.file) || resolveAnyFile(link.path, note.file, targetsByPath);
       } else {
         let path = link.path;
         try {
           path = decodeURIComponent(path);
         } catch (e) {
         }
-        target = !path && link.fragmentKind !== "none" ? note.file : resolveAnyFile(path, note.file, readableFiles);
+        target = !path && link.fragmentKind !== "none" ? note.file : resolveAnyFile(path, note.file, targetsByPath);
       }
       if (target) {
         linkTargets.set(link, target);
@@ -2681,6 +2684,7 @@ function scanVault(reader, settings, scopePaths, incremental = false, signal, on
         return [block.id, ((_a2 = blockOccurrences.get(block.id)) == null ? void 0 : _a2.length) || 0];
       })]);
     });
+    const changedOnly = incremental && scopePaths === void 0 && ((_b = baseline == null ? void 0 : baseline.scope) == null ? void 0 : _b.kind) === "vault" && baseline.settingsKey === settingsKey && !!baseline.dependencySignatures && !baseline.errors.length && !errors.length;
     if (changedOnly && baseline) {
       selectedPaths.clear();
       selected.forEach((file) => {
@@ -2734,7 +2738,7 @@ function scanVault(reader, settings, scopePaths, incremental = false, signal, on
         if (!resolution) {
           if (link.embed && settings.checks["broken-embed"]) findings.push(makeFinding("broken-embed", "high", note.file.path, link.line, link.section, link.target, "This embedded note or local attachment does not exist in the vault.", false, context));
           else if (link.kind === "wiki" && /\s/.test(link.path) && settings.checks["missing-alias"]) findings.push(makeFinding("missing-alias", "medium", note.file.path, link.line, link.section, link.target, "No note exposes this text as an alias, and no matching note path was found.", false, context));
-          else if (settings.checks[link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link"]) findings.push(makeFinding(link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link", "high", note.file.path, link.line, link.section, link.target, link.kind === "wiki" ? "The wikilink target does not resolve to a note." : "The Markdown link target does not resolve to a vault file.", false, context));
+          else if (settings.checks[link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link"]) findings.push(makeFinding(link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link", "high", note.file.path, link.line, link.section, link.target, "The link target does not resolve to a vault file.", false, context));
         } else if (link.fragmentKind !== "none" && targetNote) {
           const fragment = normalizeText(decodedFragment);
           if (link.fragmentKind === "block") {
@@ -3459,6 +3463,7 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
     const getFiles = () => this.app.vault.getFiles().map((file) => ({ path: file.path, basename: file.basename, extension: file.extension, mtime: file.stat.mtime, size: file.stat.size }));
     return {
       getFiles,
+      getHiddenFiles: (settings, signal) => this.hiddenVaultFiles(settings, signal),
       resolveWikiPath: (target, sourcePath) => {
         var _a;
         return (_a = this.app.metadataCache.getFirstLinkpathDest(target, sourcePath)) == null ? void 0 : _a.path;
@@ -3469,11 +3474,14 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
         });
         try {
           const file = this.app.vault.getAbstractFileByPath(record.path);
-          if (!(file instanceof import_obsidian11.TFile)) throw new Error("File is no longer available");
-          const content = await this.app.vault.read(file);
-          this.sourceFiles.set(file.path, file);
-          this.scannedSources.set(file.path, content);
-          return await content;
+          if (file instanceof import_obsidian11.TFile) {
+            const content = await this.app.vault.read(file);
+            this.sourceFiles.set(file.path, file);
+            this.scannedSources.set(file.path, content);
+            return content;
+          }
+          if (isHidden(record.path)) return this.app.vault.adapter.read(record.path);
+          throw new Error("File is no longer available");
         } catch (diagnosticError5) {
           (_e = (_d = diagnostics) == null ? void 0 : _d.failure) == null ? void 0 : _e.call(_d, "main.background.7408", diagnosticError5);
           throw diagnosticError5;
@@ -3482,6 +3490,34 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
         }
       }
     };
+  }
+  async hiddenVaultFiles(settings, signal) {
+    const { adapter, configDir } = this.app.vault;
+    const folders = [.../* @__PURE__ */ new Set(["/", ...this.app.vault.getAllLoadedFiles().filter((file) => file instanceof import_obsidian11.TFolder).map((folder) => folder.path)])];
+    const visited = new Set(folders);
+    const files = [];
+    for (const folder of folders) {
+      if (signal == null ? void 0 : signal.aborted) break;
+      if (folder === configDir || folder.startsWith(configDir + "/") || isIgnoredPath(folder, settings)) continue;
+      const listed = await adapter.list(folder);
+      for (const child of listed.folders) {
+        if (!isHidden(child) || visited.has(child)) continue;
+        visited.add(child);
+        folders.push(child);
+      }
+      for (const path of listed.files) {
+        if (signal == null ? void 0 : signal.aborted) break;
+        if (!isHidden(path) || isIgnoredPath(path, settings) || this.app.vault.getAbstractFileByPath(path)) continue;
+        const stat = await adapter.stat(path);
+        if ((stat == null ? void 0 : stat.type) !== "file") continue;
+        const filename = path.slice(path.lastIndexOf("/") + 1);
+        const extensionAt = filename.lastIndexOf(".");
+        const extension = extensionAt > 0 ? filename.slice(extensionAt + 1) : "";
+        const basename = extension ? filename.slice(0, extensionAt) : filename;
+        files.push({ path, basename, extension, mtime: stat.mtime, size: stat.size });
+      }
+    }
+    return files;
   }
   async openDashboard(inTab = false) {
     var _a, _b, _c, _d, _e;
@@ -3535,16 +3571,16 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
     const file = this.scanFile();
     const folder = file == null ? void 0 : file.parent;
     if (checking) return !!folder;
-    if (folder) void diagnostics.guard("main.background_12", () => this.runScan(this.app.vault.getMarkdownFiles().filter((candidate) => !folder.parent || candidate.path === folder.path || candidate.path.startsWith(`${folder.path}/`)).map((candidate) => candidate.path)));
+    if (folder) void diagnostics.guard("main.background_12", () => this.runScan(this.app.vault.getMarkdownFiles().filter((candidate) => !folder.parent || candidate.path === folder.path || candidate.path.startsWith(`${folder.path}/`)).map((candidate) => candidate.path), false, [folder.path]));
     else new import_obsidian11.Notice("Open a Markdown note first to scan its folder.");
     return true;
   }
-  addScanMenuItem(menu, paths, title) {
-    if (!paths.length) return;
+  addScanMenuItem(menu, paths, title, folders = []) {
+    if (!paths.length && !(this.settings.scanHiddenFiles && folders.length)) return;
     menu.addItem((item) => item.setTitle(title).onClick(() => {
       return diagnostics.guard("main.control_13", () => {
         var _a;
-        const diagnosticAction8 = () => void diagnostics.guard("main.background_14", () => this.runScan(paths));
+        const diagnosticAction8 = () => void diagnostics.guard("main.background_14", () => this.runScan(paths, false, folders));
         return ((_a = diagnostics) == null ? void 0 : _a.run) ? diagnostics.run("control.9178.onClick", diagnosticAction8) : diagnosticAction8();
       });
     }));
@@ -3556,14 +3592,16 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
     }
     if (file instanceof import_obsidian11.TFolder) {
       const paths = selectedFiles([file], markdownFile).map((note) => note.path);
-      this.addScanMenuItem(menu, paths, "Cairn: Scan this folder");
+      this.addScanMenuItem(menu, paths, "Cairn: Scan this folder", [file.path]);
     }
   }
   addFilesMenuItems(menu, selected) {
     const paths = new Set(selectedFiles(selected, markdownFile).map((file) => file.path));
-    this.addScanMenuItem(menu, [...paths], `Cairn: Scan ${paths.size} selected note${paths.size === 1 ? "" : "s"}`);
+    const folders = selected.filter((file) => file instanceof import_obsidian11.TFolder).map((folder) => folder.path);
+    const title = this.settings.scanHiddenFiles && folders.length ? "Cairn: Scan selected notes" : `Cairn: Scan ${paths.size} selected note${paths.size === 1 ? "" : "s"}`;
+    this.addScanMenuItem(menu, [...paths], title, folders);
   }
-  async runScan(scopePaths, incremental = false) {
+  async runScan(scopePaths, incremental = false, scopeFolders = []) {
     var _a, _b, _c, _d, _e, _f, _g;
     const diagnosticEnd9 = (_c = (_b = (_a = diagnostics) == null ? void 0 : _a.start) == null ? void 0 : _b.call(_a, "main.runScan")) != null ? _c : (() => {
     });
@@ -3586,7 +3624,7 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
       const view = this.getView();
       view == null ? void 0 : view.setProgress({ phase: "indexing", currentPath: "", scanned: 0, total: 0, findings: 0 });
       try {
-        const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view == null ? void 0 : view.setProgress(progress), this.lastFindings, this.reportNeedsScan ? void 0 : this.lastScan);
+        const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view == null ? void 0 : view.setProgress(progress), this.lastFindings, this.reportNeedsScan ? void 0 : this.lastScan, scopeFolders);
         if (result.cancelled) {
           new import_obsidian11.Notice(`Cairn scan cancelled after ${result.filesScanned} file(s).`);
           return;
@@ -3682,6 +3720,10 @@ var CairnVaultLinterPlugin = class extends import_obsidian11.Plugin {
   async openFinding(finding) {
     const file = this.app.vault.getAbstractFileByPath(finding.sourcePath) || this.sourceFiles.get(finding.sourcePath);
     if (!(file instanceof import_obsidian11.TFile) || this.app.vault.getAbstractFileByPath(file.path) !== file) {
+      if (isHidden(finding.sourcePath) && await this.app.vault.adapter.exists(finding.sourcePath)) {
+        new import_obsidian11.Notice("Obsidian does not open " + finding.sourcePath + " as a note. Its findings are available in this report.");
+        return;
+      }
       new import_obsidian11.Notice(`The note ${finding.sourcePath} is missing. Run a new scan to locate current findings.`);
       return;
     }
@@ -4004,7 +4046,7 @@ var CairnView = class extends import_obsidian11.ItemView {
     __publicField(this, "progress", null);
     __publicField(this, "typeFilter", "all");
     __publicField(this, "severityFilter", "all");
-    __publicField(this, "folderFilter", "all");
+    __publicField(this, "folderFilter", "");
     __publicField(this, "stateFilter", "unresolved");
     __publicField(this, "scanScope", "vault");
     __publicField(this, "filtersOpen", false);
@@ -4102,7 +4144,10 @@ var CairnView = class extends import_obsidian11.ItemView {
       const recovery = root.createDiv({ cls: "cairn-recovery" });
       this.button(recovery, "Undo last repair", () => void this.plugin.rollbackLastRepair());
       if (this.plugin.lastFindings.length || this.plugin.lastErrors.length) this.renderResults(root);
-      else root.createEl("p", { text: this.plugin.lastScan ? "No findings in the checked scope." : "Run a scan to see grouped findings and safe repair options." }).addClass("cairn-empty");
+      else {
+        if (this.plugin.lastScan) this.renderExportButton(recovery);
+        root.createEl("p", { text: this.plugin.lastScan ? "No findings in the checked scope." : "Run a scan to see grouped findings and safe repair options." }).addClass("cairn-empty");
+      }
       root.createEl("small", { text: `Cairn Vault Linter ${this.plugin.manifest.version}` });
       root.scrollTop = scrollTop;
     };
@@ -4122,6 +4167,8 @@ var CairnView = class extends import_obsidian11.ItemView {
   renderResults(root) {
     var _a;
     const diagnosticAction24 = () => {
+      const folders = this.findingFolders();
+      if (!folders.includes(this.folderFilter)) this.folderFilter = "";
       const findings = this.filteredFindings();
       const filterDetails = root.createEl("details", { cls: "cairn-filter-details" });
       filterDetails.open = this.filtersOpen;
@@ -4138,19 +4185,18 @@ var CairnView = class extends import_obsidian11.ItemView {
         this.severityFilter = value;
         this.render();
       });
-      const folders = [...new Set(this.plugin.lastFindings.map((finding) => finding.sourcePath.split("/").slice(0, -1).join("/") || "/"))].sort();
-      this.select(toolbar, "Folder", this.folderFilter, ["all", ...folders], (value) => {
+      this.select(toolbar, "Folder", this.folderFilter, ["", ...folders], (value) => {
         this.folderFilter = value;
         this.render();
-      });
+      }, (value) => value || "All folders");
       this.select(toolbar, "State", this.stateFilter, ["all", "unresolved", "ignored"], (value) => {
         this.stateFilter = value;
         this.render();
       });
-      const repairable = findings.filter((finding) => finding.repair && !finding.ignored);
+      const repairable = findings.filter((finding) => this.hasRepair(finding));
       const actions = root.createDiv({ cls: "cairn-actions" });
       if (repairable.length) this.button(actions, `Review ${repairable.length} repair${repairable.length === 1 ? "" : "s"}`, () => void this.plugin.reviewRepairs(findings), true, !this.plugin.reportIsStale());
-      this.button(actions, "Export report", () => void this.plugin.exportReport(this.plugin.settings.defaultReportFormat));
+      this.renderExportButton(actions);
       const suggestions = root.createEl("details", { cls: "cairn-suggestions" });
       const optionalCount = findings.filter((finding) => finding.type === "duplicate-link").length;
       suggestions.hidden = optionalCount === 0;
@@ -4183,8 +4229,17 @@ var CairnView = class extends import_obsidian11.ItemView {
     };
     return ((_a = diagnostics) == null ? void 0 : _a.run) ? diagnostics.run("main.renderResults", diagnosticAction24) : diagnosticAction24();
   }
+  findingFolders() {
+    return [...new Set(this.plugin.lastFindings.map((finding) => sourceFolder(finding.sourcePath) || "/"))].sort();
+  }
+  renderExportButton(parent) {
+    this.button(parent, "Export report", () => void this.plugin.exportReport(this.plugin.settings.defaultReportFormat));
+  }
+  hasRepair(finding) {
+    return !!finding.repair && !finding.ignored && (!isHidden(finding.sourcePath) || this.app.vault.getAbstractFileByPath(finding.sourcePath) instanceof import_obsidian11.TFile);
+  }
   filteredFindings() {
-    return this.plugin.lastFindings.filter((finding) => (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (this.folderFilter === "all" || (finding.sourcePath.split("/").slice(0, -1).join("/") || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
+    return this.plugin.lastFindings.filter((finding) => (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (!this.folderFilter || (sourceFolder(finding.sourcePath) || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
   }
   renderFinding(parent, finding) {
     var _a;
@@ -4205,7 +4260,7 @@ var CairnView = class extends import_obsidian11.ItemView {
       }
       const buttons = card.createDiv({ cls: "cairn-finding-actions" });
       this.button(buttons, "Open note", () => void this.plugin.openFinding(finding));
-      if (finding.repair && !finding.ignored && !this.plugin.reportIsStale()) this.button(buttons, "Review repair", () => void diagnostics.guard("main.background_29", () => this.plugin.reviewRepairs([finding])), true);
+      if (this.hasRepair(finding) && !this.plugin.reportIsStale()) this.button(buttons, "Review repair", () => void diagnostics.guard("main.background_29", () => this.plugin.reviewRepairs([finding])), true);
       if (finding.ignored) this.button(buttons, "Restore finding", () => void this.plugin.restoreFinding(finding));
       else this.button(buttons, "Ignore...", () => void diagnostics.guard("main.background_30", () => this.plugin.ignoreFinding(finding)));
     };
@@ -4217,13 +4272,16 @@ var CairnView = class extends import_obsidian11.ItemView {
     item.createEl("strong", { text: value });
     item.createEl("small", { text: hint });
   }
-  select(parent, label2, value, options, onChange) {
+  select(parent, label2, value, options, onChange, optionLabel) {
     const wrapper = parent.createDiv({ cls: "cairn-filter" });
     const id = `cairn-${label2.toLowerCase().replace(/\s+/g, "-")}`;
     const labelEl = wrapper.createEl("label", { text: label2, attr: { for: id } });
     labelEl.addClass("cairn-filter-label");
     const select = wrapper.createEl("select", { attr: { id } });
-    options.forEach((option) => select.createEl("option", { text: { vault: "Full vault", note: "Current note", folder: "Current folder", changed: "Changed notes" }[option] || (option === "all" ? "All" : FINDING_LABELS[option] || SEVERITY_LABELS[option] || option), value: option }));
+    options.forEach((option) => {
+      var _a;
+      return select.createEl("option", { text: (_a = optionLabel == null ? void 0 : optionLabel(option)) != null ? _a : { vault: "Full vault", note: "Current note", folder: "Current folder", changed: "Changed notes" }[option] || (option === "all" ? "All" : FINDING_LABELS[option] || SEVERITY_LABELS[option] || option), value: option });
+    });
     select.value = value;
     select.onchange = diagnostics.wrap("main.filter_changed", () => onChange(select.value));
   }
@@ -4529,6 +4587,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.checks[type] = value;
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError64) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.40380.onChange", diagnosticError64);
               throw diagnosticError64;
@@ -4548,6 +4607,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.ignoredFolders = value;
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError65) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.ignored_folders.onChange", diagnosticError65);
               throw diagnosticError65;
@@ -4567,6 +4627,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.ignoredPatterns = value;
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError66) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.ignored_file_patterns.onChange", diagnosticError66);
               throw diagnosticError66;
@@ -4586,6 +4647,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.scanHiddenFiles = value;
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError67) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.scan_hidden_files.onChange", diagnosticError67);
               throw diagnosticError67;
@@ -4605,6 +4667,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.scanNonMarkdownFiles = value;
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError68) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.scan_non_markdown_files.onChange", diagnosticError68);
               throw diagnosticError68;
@@ -4624,6 +4687,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.emptyStubMaxCharacters = Number(value);
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError69) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.nearly_empty_maximum_characters.onChange", diagnosticError69);
               throw diagnosticError69;
@@ -4643,6 +4707,7 @@ var CairnSettingTab = class extends import_obsidian11.PluginSettingTab {
             try {
               this.plugin.settings.emptyStubMaxMeaningfulLines = Number(value);
               await this.plugin.saveData(this.plugin.settings);
+              await this.plugin.refreshDashboard();
             } catch (diagnosticError70) {
               (_e2 = (_d2 = diagnostics) == null ? void 0 : _d2.failure) == null ? void 0 : _e2.call(_d2, "control.nearly_empty_maximum_meaningful_lines.onChange", diagnosticError70);
               throw diagnosticError70;

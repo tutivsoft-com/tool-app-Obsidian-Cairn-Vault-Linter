@@ -12,6 +12,7 @@ import type {
 
 export interface VaultReader {
   getFiles(): VaultFileRecord[];
+  getHiddenFiles?(settings: CairnSettings, signal?: AbortSignal): Promise<VaultFileRecord[]>;
   read(file: VaultFileRecord): Promise<string>;
   resolveWikiPath?(target: string, sourcePath: string): string | undefined;
 }
@@ -281,14 +282,14 @@ function matchesPattern(path: string, pattern: string): boolean {
   return regex.test(normalized);
 }
 
-function isIgnoredPath(path: string, settings: CairnSettings): boolean {
+export function isIgnoredPath(path: string, settings: CairnSettings): boolean {
   const normalized = normalizePath(path);
   const folders = settings.ignoredFolders.split(/\r?\n|,/).map((value) => normalizePath(value)).filter(Boolean);
   if (folders.some((folder) => normalized === folder || normalized.startsWith(`${folder}/`))) return true;
   return settings.ignoredPatterns.split(/\r?\n|,/).some((pattern) => matchesPattern(normalized, pattern));
 }
 
-function isHidden(path: string): boolean {
+export function isHidden(path: string): boolean {
   return normalizePath(path).split("/").some((part) => part.startsWith("."));
 }
 
@@ -343,27 +344,30 @@ export function ignoreRuleMatches(finding: Finding, item: CairnSettings["ignored
   return item.key === "/" ? !finding.sourcePath.includes("/") : finding.sourcePath === item.key || finding.sourcePath.startsWith(`${item.key}/`);
 }
 
-export function scanVault(reader: VaultReader, settings: CairnSettings, scopePaths?: string[], incremental = false, signal?: AbortSignal, onProgress?: (progress: ScanProgress) => void, previousFindings: Finding[] = [], baseline?: ScanResult | null): Promise<ScanResult> {
+export function scanVault(reader: VaultReader, settings: CairnSettings, scopePaths?: string[], incremental = false, signal?: AbortSignal, onProgress?: (progress: ScanProgress) => void, previousFindings: Finding[] = [], baseline?: ScanResult | null, scopeFolders: readonly string[] = []): Promise<ScanResult> {
   const started = Date.now();
   settings = { ...settings, checks: { ...settings.checks }, ignoredFindings: [...settings.ignoredFindings] };
   return (async () => {
-    // Keep all eligible files in the target index so a Markdown note can
-    // resolve an existing attachment even when attachment contents are not
-    // selected for scanning. The scan list is a separate concern.
-    const allFiles = reader.getFiles().filter((file) => !isIgnoredPath(file.path, settings) && (settings.scanHiddenFiles || !isHidden(file.path)));
+    const files = reader.getFiles();
+    const hidden = settings.scanHiddenFiles ? await reader.getHiddenFiles?.(settings, signal) : undefined;
+    const visibleFiles = hidden ? [...files, ...hidden] : files.filter(file => settings.scanHiddenFiles || !isHidden(file.path));
+    const allFiles = visibleFiles.filter(file => !isIgnoredPath(file.path, settings));
     const scanFiles = allFiles.filter((file) => settings.scanNonMarkdownFiles || file.extension.toLowerCase() === "md");
-    const selected = scopePaths !== undefined ? scanFiles.filter((file) => scopePaths.includes(file.path)) : scanFiles;
+    const selected = scopePaths === undefined ? scanFiles : scanFiles.filter(file =>
+      scopePaths.includes(file.path) || (isHidden(file.path) && scopeFolders.some(folder => folder === "/" || file.path.startsWith(folder + "/"))));
     const selectedPaths = new Set(selected.map((file) => file.path));
     const errors: ScanError[] = [];
     const signatures: Record<string, string> = {};
-    allFiles.forEach((file) => signatures[file.path] = fileSignature(file));
-    const noteFiles = allFiles.filter((file) => file.extension.toLowerCase() === "md");
+    const noteFiles = allFiles.filter(file => file.extension.toLowerCase() === "md");
+    // Ignored attachments can still be link targets. Track their metadata so
+    // an incremental scan rechecks source notes when an attachment disappears.
+    const targetFiles = [...noteFiles, ...visibleFiles.filter(file => file.extension.toLowerCase() !== "md")];
+    targetFiles.forEach((file) => signatures[file.path] = fileSignature(file));
     const reports = new Set<string>();
     const byPath = new Map<string, NoteIndex>();
     const byBasename = new Map<string, NoteIndex[]>();
     const byAlias = new Map<string, NoteIndex[]>();
     const settingsKey = scanSettingsKey(settings);
-    const changedOnly = incremental && scopePaths === undefined && baseline?.scope?.kind === "vault" && baseline.settingsKey === settingsKey && !!baseline.dependencySignatures && !baseline.errors.length;
     const scope = { kind: scopePaths === undefined ? "vault" as const : "selection" as const, paths: selected.map(file => file.path).sort() };
     const comparisonKey = JSON.stringify([scope.kind, scope.kind === "selection" ? scope.paths : [], settingsKey, settings.ignoredFindings]);
     let scanned = 0;
@@ -389,7 +393,7 @@ diagnostics.failure("core.caught_1", error);
       }
       await Promise.resolve();
     }
-    const readableFiles = new Map<string, VaultFileRecord>(allFiles.map((file) => [normalizePath(file.path), file]));
+    const targetsByPath = new Map(targetFiles.map(file => [normalizePath(file.path), file]));
 
     const incoming = new Map<string, number>();
     const linkTargets = new Map<ParsedLink, VaultFileRecord>();
@@ -398,13 +402,13 @@ diagnostics.failure("core.caught_1", error);
       let target: VaultFileRecord | undefined;
       if (link.kind === "wiki") {
         const nativePath = link.path && reader.resolveWikiPath?.(link.path, note.file.path);
-        target = (nativePath ? readableFiles.get(normalizePath(nativePath)) : undefined)
+        target = (nativePath ? targetsByPath.get(normalizePath(nativePath)) : undefined)
           || resolveNote(link.path, note.file, byPath, byBasename, byAlias)?.file
-          || resolveAnyFile(link.path, note.file, readableFiles);
+          || resolveAnyFile(link.path, note.file, targetsByPath);
       } else {
         let path = link.path;
         try { path = decodeURIComponent(path); } catch { /* Use the literal path. */ }
-        target = !path && link.fragmentKind !== "none" ? note.file : resolveAnyFile(path, note.file, readableFiles);
+        target = !path && link.fragmentKind !== "none" ? note.file : resolveAnyFile(path, note.file, targetsByPath);
       }
       if (target) {
         linkTargets.set(link, target);
@@ -430,6 +434,8 @@ diagnostics.failure("core.caught_1", error);
       });
       dependencySignatures[note.file.path] = JSON.stringify([targets, incoming.get(note.file.path) || 0, note.blocks.map(block => [block.id, blockOccurrences.get(block.id)?.length || 0])]);
     });
+    const changedOnly = incremental && scopePaths === undefined && baseline?.scope?.kind === "vault"
+      && baseline.settingsKey === settingsKey && !!baseline.dependencySignatures && !baseline.errors.length && !errors.length;
     if (changedOnly && baseline) {
       selectedPaths.clear();
       selected.forEach(file => {
@@ -478,7 +484,7 @@ diagnostics.failure("core.caught_1", error);
         if (!resolution) {
           if (link.embed && settings.checks["broken-embed"]) findings.push(makeFinding("broken-embed", "high", note.file.path, link.line, link.section, link.target, "This embedded note or local attachment does not exist in the vault.", false, context));
           else if (link.kind === "wiki" && /\s/.test(link.path) && settings.checks["missing-alias"]) findings.push(makeFinding("missing-alias", "medium", note.file.path, link.line, link.section, link.target, "No note exposes this text as an alias, and no matching note path was found.", false, context));
-          else if (settings.checks[link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link"]) findings.push(makeFinding(link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link", "high", note.file.path, link.line, link.section, link.target, link.kind === "wiki" ? "The wikilink target does not resolve to a note." : "The Markdown link target does not resolve to a vault file.", false, context));
+          else if (settings.checks[link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link"]) findings.push(makeFinding(link.kind === "wiki" ? "broken-wikilink" : "broken-markdown-link", "high", note.file.path, link.line, link.section, link.target, "The link target does not resolve to a vault file.", false, context));
         } else if (link.fragmentKind !== "none" && targetNote) {
           const fragment = normalizeText(decodedFragment);
           if (link.fragmentKind === "block") {
