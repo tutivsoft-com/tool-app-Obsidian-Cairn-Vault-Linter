@@ -2,9 +2,9 @@
 
 Inspect vault hygiene and apply supported repairs with recovery records.
 
-## Preparing version 3.4.88
+## Release 3.4.88
 
-Adds optional AI review tools, selectable repairs, repair recovery and scan comparisons. Local build and tests passed. Community publication is pending.
+Adds optional AI review tools, selectable repairs, repair recovery and scan comparisons. Local build and tests passed. [Published on GitHub](https://github.com/tutivsoft-com/tool-app-Obsidian-Cairn-Vault-Linter/releases/tag/3.4.88) and confirmed in Obsidian Community on 4 December 2026.
 
 ## Use
 
