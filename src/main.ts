@@ -1,3 +1,8 @@
+import { AttachmentPicker, RepairReview, action, renderFeedback, renderReceipt } from "./cleanup-ui";
+import { attachment, compareFindings, resolvedPlans, plannedNote, type ScanChanges, type Receipt, type RepairPlan, type Reason } from "./cleanup";
+import { matomoFor } from "./matomo-plugin";
+import { AiReview } from "./ai-review";
+import { aiPreferences, matchesCheck, type ReportCheck } from "./ai-options";
 import { initializeMatomo } from "./matomo-plugin";
 import { selectedFiles, markdownFile, registerSelectionAction } from "./selection-scope";
 import { diagnostics } from "./diagnostics.ts";
@@ -49,6 +54,8 @@ function mergeSettings(data: Partial<CairnSettings> | null | undefined): CairnSe
   return {
     ...DEFAULT_SETTINGS,
     ...data,
+    ai: aiPreferences(data?.ai),
+    expandEditList:data?.expandEditList ?? data?.reviewBeforeApply ?? true,
     checks: { ...DEFAULT_CHECKS, ...(data?.checks || {}) },
     settingsMode: data?.settingsMode === "advanced" ? "advanced" : "simple",
     defaultReportFormat: data?.defaultReportFormat === "csv" || data?.defaultReportFormat === "json" ? data.defaultReportFormat : "markdown",
@@ -68,30 +75,10 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function diffPreview(before: string, after: string): string {
-  const beforeLines = before.split(/\r?\n/);
-  const afterLines = after.split(/\r?\n/);
-  let first = 0;
-  while (first < beforeLines.length && first < afterLines.length && beforeLines[first] === afterLines[first]) first++;
-  const beforeEnd = Math.min(beforeLines.length, first + 8);
-  const afterEnd = Math.min(afterLines.length, first + 8);
-  return [
-    "Before:",
-    ...beforeLines.slice(first, beforeEnd).map((line) => `- ${line}`),
-    "After:",
-    ...afterLines.slice(first, afterEnd).map((line) => `+ ${line}`)
-  ].join("\n");
-}
-
-interface RepairPlan {
-  path: string;
-  before: string;
-  after: string;
-  proposals: RepairProposal[];
-}
-
 export default class CairnVaultLinterPlugin extends Plugin {
   support!: PluginSupport;
+  ai!: AiReview;
+  scanText(path: string) { return this.scannedSources.get(path); }
   declare settings: CairnSettings;
   billingSummaryRefresh?: () => void;
   lastFindings: Finding[] = [];
@@ -103,6 +90,7 @@ export default class CairnVaultLinterPlugin extends Plugin {
   private sourceFiles = new Map<string, TFile>();
   private lastNote: TFile | null = null;
   private repairApplying = false;
+  private confirmingReceipts=false;
   nativeWriting = false;
   private scannedSources=new Map<string,string>();
   private scanPreview?: {id:string;result:ScanResult;findings:Finding[];revealed:boolean;authorization?:NativeReservation};
@@ -129,16 +117,32 @@ try {
     this.support = new PluginSupport(this, { name: "Cairn Vault Linter", summary: "Scan vault health, review findings, and confirm repair changes and credit costs.", quickStart: ["Open the Cairn view.", "Run a scan with the default checks.", "Review available repairs and confirm their credit cost."], commands: ["Open vault linter", "Scan vault", "Rollback last repair"], troubleshooting: ["Use Copy diagnostic log before reporting a problem.", "Run a fresh scan if files changed after the report was created."] });
     this.support.start();
     this.settings = mergeSettings(await this.loadData());
+    this.ai = new AiReview(this);
 diagnosticStartupEnd = diagnostics?.start?.("startup.initialize") ?? (() => {});
 
     await initializeBilling(this);
     await recoverNative({app:this.app,settings:this.settings,persistNative:()=>this.persistBillingSettings()});
+    await this.recoverReceipts();
+    this.legacyUndo=!this.settings.receipts?.length && await this.app.vault.adapter.exists(this.journalPath());
     this.registerInterval(window.setInterval(() => {
 return diagnostics.guard("main.timer_1", () => { if (Object.keys(this.settings.pendingCheckoutKeys ?? {}).length) void diagnostics.guard("main.background_2", () => (syncBalance(this)));
 });
 }, 15000));
+    this.registerInterval(window.setInterval(()=>void this.confirmPendingReceipts(),60000));
     this.reader = this.createReader();
     this.lastNote = this.app.workspace.getActiveFile();
+    this.registerEvent(this.app.metadataCache.on("resolved",()=>{
+      const plans=this.settings.plannedNotes || [];
+      if(!plans.length || this.scanAbort)return;
+      const done=resolvedPlans(this.app,plans);
+      if(!done.size)return;
+      this.settings.plannedNotes=plans.filter(p=>!done.has(p.key));
+      if(this.lastScan){
+        this.lastScan.findings=this.lastScan.findings.filter(f=>!done.has(plannedNote(f)?.key || ""));
+        this.classifyFindings();this.scanChanges=null;this.comparisonDelta=null;this.reportNeedsScan=true;
+      }
+      void this.persistBillingSettings().then(()=>this.refreshDashboard()).catch(()=>new Notice("Could not save planned notes."));
+    }));
     this.registerEvent(this.app.workspace.on("file-open", (file) => {
       if (file?.extension.toLowerCase() === "md") this.lastNote = file;
     }));
@@ -167,6 +171,8 @@ return diagnostics.guard("main.event_7", () => { if (info.file instanceof TFile)
 return diagnostics.guard("main.onunload_8", () => {
 const diagnosticAction3 = () => {
 
+    this.activeReview?.close();
+    this.ai?.dispose();
     this.scanAbort?.abort();
 
 }; return diagnostics?.run ? diagnostics.run("main.onunload", diagnosticAction3) : diagnosticAction3();
@@ -288,6 +294,11 @@ try {
   }
 
   async rescanReport(): Promise<void> {
+    if(this.lastSelectionFolders?.length && this.lastScan?.scope?.kind==="selection"){
+      const folders=this.lastSelectionFolders;
+      const paths=this.app.vault.getMarkdownFiles().filter(file=>folders.some(f=>f==="/" || file.path.startsWith(f+"/"))).map(f=>f.path);
+      await this.runScan([...new Set([...paths,...this.lastSelectedOutsideFolders])],false,folders);return;
+    }
     await this.runScan(this.lastScan?.scope?.kind === "selection" ? this.lastScan.scope.paths : undefined);
   }
 
@@ -354,18 +365,24 @@ try {
     const view = this.getView();
     view?.setProgress({ phase: "indexing", currentPath: "", scanned: 0, total: 0, findings: 0 });
     try {
-      const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view?.setProgress(progress), this.lastFindings, this.reportNeedsScan ? undefined : this.lastScan, scopeFolders);
+      const result = await scanVault(this.reader, this.settings, scopePaths, incremental, this.scanAbort.signal, (progress) => view?.setProgress(progress), this.lastScan?.findings || [], this.reportNeedsScan ? undefined : this.lastScan, scopeFolders);
       if (result.cancelled) {
         new Notice(`Cairn scan cancelled after ${result.filesScanned} file(s).`);
         return;
       }
-      this.comparisonDelta = !this.reportNeedsScan && !result.errors.length && !this.lastScan?.errors.length && !!result.comparisonKey && this.lastScan?.comparisonKey === result.comparisonKey ? findingCounts(result.findings).total - findingCounts(this.lastFindings).total : null;
       this.lastScan = result;
       this.reportNeedsScan = false;
       this.lastErrors = result.errors;
-      const fullFindings=applyIgnoredFindings(result.findings, this.settings.ignoredFindings);
-      this.scanPreview={id:jobId(),result,findings:fullFindings,revealed:true};
-      this.lastFindings = fullFindings;
+      const planned=this.settings.plannedNotes || [];
+      const completed=resolvedPlans(this.app,planned);
+      this.settings.plannedNotes=planned.filter(p=>!completed.has(p.key));
+      this.classifyFindings();
+      this.scanPreview={id:jobId(),result,findings:this.lastFindings,revealed:true};
+      const folderSet=new Set(scopeFolders);
+      const selected=(scopePaths || []).filter(path=>!scopeFolders.some(folder=>folder==="/" || path.startsWith(folder+"/"))).sort();
+      this.lastSelectionFolders=[...folderSet];this.lastSelectedOutsideFolders=selected;
+      this.compareScan(JSON.stringify([scopePaths===undefined?"vault":"selection",[...folderSet].sort(),selected,result.settingsKey,
+        this.settings.ignoredFindings.map(r=>[r.key,r.scope])]));
       this.lastErrors = result.errors;
       const counts = findingCounts(this.lastFindings);
       this.settings.previousFindingCount = this.settings.lastScanFindingCount;
@@ -425,7 +442,8 @@ try {
 }
 
   async refreshIgnoreRules(): Promise<void> {
-    this.lastFindings = applyIgnoredFindings(this.lastFindings, this.settings.ignoredFindings);
+    this.classifyFindings();
+    this.scanChanges=null;
     if (this.scanPreview) this.scanPreview.findings = this.lastFindings;
     this.comparisonDelta = null;
     await this.saveData(this.settings);
@@ -474,6 +492,167 @@ try {
     return this.reportNeedsScan || (!!this.lastScan?.settingsKey && this.lastScan.settingsKey !== scanSettingsKey(this.settings));
   }
 
+
+  private activeReview?:RepairReview;
+  private openRepairReview(plans:RepairPlan[],checked?:RepairProposal[]) {
+    this.activeReview?.close();
+    this.activeReview=new RepairReview(this,plans,checked,()=>{this.activeReview=undefined;},checked ? this.settings.savedRepairReview : undefined);
+    this.activeReview.open();
+  }
+  async rememberReview(plans: RepairPlan[], selected: Set<RepairProposal>): Promise<void> {
+    this.settings.savedRepairReview = await Promise.all(plans.map(async p=>({path:p.path,hash:await digest(p.before),
+      proposals:p.proposals,checked:p.proposals.flatMap((edit,i)=>selected.has(edit)?[i]:[])})));
+    await this.saveData(this.settings);
+  }
+  async forgetReview() {
+    if (!this.settings.savedRepairReview) return;
+    delete this.settings.savedRepairReview; await this.saveData(this.settings); await this.refreshDashboard();
+  }
+  async resumeReview() {
+    const plans:RepairPlan[]=[], checked:RepairProposal[]=[];
+    for(const item of this.settings.savedRepairReview || []) {
+      const file=this.app.vault.getAbstractFileByPath(item.path);
+      if(!(file instanceof TFile))continue;
+      const before=await this.app.vault.read(file);
+      if(await digest(before)!==item.hash)continue;
+      const proposals=item.proposals.filter(p=>!p.destinationPath || this.app.vault.getAbstractFileByPath(p.destinationPath) instanceof TFile);
+      if(!proposals.length)continue;
+      plans.push({path:file.path,before,proposals,after:applyTextRepairs(before,proposals).after});
+      for(const index of item.checked) if(proposals.includes(item.proposals[index]))checked.push(item.proposals[index]);
+    }
+    if(!plans.length){new Notice("These notes have changed. Rescan to review their current links.");await this.forgetReview();return;}
+    if(plans.length!==this.settings.savedRepairReview?.length)new Notice("Changed or missing notes were left out of the saved selection.");
+    this.openRepairReview(plans,checked);
+  }
+  async validateReview(plans:RepairPlan[]) {
+    if(this.scanAbort || this.repairApplying || this.reportIsStale())throw Error("Rescan or finish the current operation before repairing.");
+    for(const p of plans) {
+      const file=this.app.vault.getAbstractFileByPath(p.path);
+      if(!(file instanceof TFile) || await this.app.vault.read(file)!==p.before || isIgnoredPath(p.path,this.settings) || (isHidden(p.path) && !this.settings.scanHiddenFiles))throw Error(p.path+" changed or is excluded. Rescan before applying.");
+      if(p.proposals.some(e=>e.destinationPath && !(this.app.vault.getAbstractFileByPath(e.destinationPath) instanceof TFile)))throw Error("A destination moved. Review the links again.");
+    }
+  }
+  private lastSelectionFolders:string[]=[];
+  private lastSelectedOutsideFolders:string[]=[];
+  scanChanges:ScanChanges|null=null;
+  plannedFindings:Finding[]=[];
+  private classifyFindings() {
+    const all=applyIgnoredFindings(this.lastScan?.findings || [],this.settings.ignoredFindings);
+    const keys=new Set(this.settings.plannedNotes?.map(p=>p.key));
+    this.plannedFindings=[];this.lastFindings=[];
+    for(const f of all) {
+      const planned=plannedNote(f);
+      (planned && keys.has(planned.key)?this.plannedFindings:this.lastFindings).push(f);
+    }
+    if(this.scanPreview)this.scanPreview.findings=this.lastFindings;
+  }
+  async togglePlanned(f:Finding|string) {
+    const existing=this.settings.plannedNotes || [];
+    if(typeof f==="string")this.settings.plannedNotes=existing.filter(n=>n.key!==f);
+    else {
+      const note=plannedNote(f);
+      if(!note || existing.some(n=>n.key===note.key))return;
+      this.settings.plannedNotes=[...existing,note];
+      for(const baseline of this.settings.scanBaselines || [])baseline.items=baseline.items.filter(item=>item.plannedKey!==note.key);
+    }
+    this.scanChanges=null;
+    this.comparisonDelta=null;
+    this.classifyFindings();
+    await this.saveData(this.settings);await this.refreshDashboard();
+  }
+  private compareScan(scope:string) {
+    this.scanChanges=null;this.comparisonDelta=null;
+    if(this.lastErrors.length)return;
+    const active=this.lastFindings.filter(f=>!f.ignored);
+    const history=this.settings.scanBaselines || [];
+    const prev=history.find(b=>b.scope===scope);
+    if(prev) {
+      this.scanChanges=compareFindings(prev.items,active);
+      this.comparisonDelta=this.scanChanges.added.size-this.scanChanges.fixed.length;
+    }
+    const items=active.map(f=>({sourcePath:f.sourcePath,type:f.type,target:f.target,line:f.line,plannedKey:plannedNote(f)?.key}));
+    this.settings.scanBaselines=[{scope,items},...history.filter(b=>b.scope!==scope)].slice(0,8);
+  }
+  legacyUndo=false;
+  feedbackVisible=false;
+  showBuyerQuestion() {
+    if(this.settings.showFeedback===false)return false;
+    if(this.settings.buyerFeedback==="available") {
+      this.feedbackVisible=true;
+      this.settings.buyerFeedback="shown";
+      void this.persistBillingSettings();
+    }
+    return this.feedbackVisible && this.settings.buyerFeedback==="shown";
+  }
+  private receiptPath(id:string) {
+    if(!/^v2native_[a-f0-9-]+$/i.test(id))throw Error("Invalid repair receipt.");
+    return this.journalPath().replace(/repair-journal\.json$/,"receipt-"+id+".json");
+  }
+  async trimReceipts() {
+    const history=this.settings.receipts || [];
+    const keep=history.filter((r,i)=>i<(this.settings.historyLimit ?? 10) || r.status==="pending" || !r.finished);
+    this.settings.receipts=keep;
+    await this.saveData(this.settings);
+    for(const r of history)if(!keep.includes(r)) {
+      const path=this.receiptPath(r.id);
+      if(await this.app.vault.adapter.exists(path))await this.app.vault.adapter.remove(path);
+    }
+  }
+  async confirmPendingReceipts() {
+    if(this.repairApplying || this.confirmingReceipts || !this.settings.billingAccountLinked ||
+      !this.settings.receipts?.some(r=>r.status==="pending" || !r.finished))return;
+    this.confirmingReceipts=true;
+    try {
+      await recoverNative({app:this.app,settings:this.settings,persistNative:()=>this.persistBillingSettings()});
+      await this.recoverReceipts();await this.refreshDashboard();
+    } catch(err) { diagnostics.failure("repair.receiptRecovery",err); }
+    finally {this.confirmingReceipts=false;}
+  }
+  private async recoverReceipts() {
+    for(const receipt of this.settings.receipts || []) {
+      if(receipt.status!=="pending" && receipt.finished)continue;
+      const operations=(this.settings as CairnSettings & {operationJournal?:{event_id:string;state:string;paid_units:number;unwritten_paths?:string[]}[]}).operationJournal;
+      const row=operations?.find(o=>o.event_id===receipt.id);
+      if(!row || !["committed","released","denied","uncertain_released"].includes(row.state))continue;
+      if(!receipt.finished) {
+        let journal:RepairJournal;
+        try { journal=JSON.parse(await this.app.vault.adapter.read(this.receiptPath(receipt.id))) as RepairJournal; }
+        catch { continue; }
+        const verified:typeof receipt.files=[];
+        let unresolved=false;
+        for(const file of receipt.files) {
+          const original=journal.entries.find(e=>e.path===file.path);
+          try {
+            const current=await this.app.vault.adapter.read(file.path);
+            if(!row.unwritten_paths?.includes(file.path) && original && current===original.after)verified.push(file);
+            else if(row.unwritten_paths?.includes(file.path) || original && current===original.before) {
+              if(!receipt.skipped.includes(file.path))receipt.skipped.push(file.path);
+            } else unresolved=true;
+          } catch {unresolved=true;}
+        }
+        if(!unresolved){
+          receipt.files=verified;receipt.finished=true;
+          receipt.failed=receipt.failed.filter(error=>!verified.some(file=>error.startsWith(file.path+":")));
+        }
+      }
+      receipt.paid=row.paid_units>0;
+      receipt.status=row.state==="committed"?"committed":"released";
+      this.offerFeedback(receipt);
+    }
+    if(this.settings.receipts?.length)await this.saveData(this.settings);
+  }
+  private offerFeedback(receipt:Receipt) {
+    if(receipt.finished && receipt.status==="committed" && receipt.paid && receipt.files.length && !this.settings.buyerFeedback)
+      this.settings.buyerFeedback="available";
+  }
+  async finishFeedback(reason?:Reason) {
+    if(!this.feedbackVisible || this.settings.buyerFeedback!=="shown")return;
+    this.feedbackVisible=false;
+    this.settings.buyerFeedback=reason?"answered":"dismissed";
+    await this.saveData(this.settings);
+    if(reason)void matomoFor(this)?.event("feature","completed","buyer_"+reason);
+    await this.refreshDashboard();
+  }
   async reviewRepairs(findings: Finding[]): Promise<void> {
 const diagnosticEnd13 = diagnostics?.start?.("main.reviewRepairs") ?? (() => {});
 try {
@@ -492,27 +671,27 @@ try {
       if (!(file instanceof TFile)) continue;
       const before = this.scannedSources.get(path);
       if(before===undefined || await this.app.vault.read(file)!==before){new Notice("The source changed since the scan. Your original report is saved. Run a new scan before applying repairs.");continue;}
-      const proposals = fileFindings.map((finding) => finding.repair!);
-      const after = applyTextRepairs(before, proposals).after;
-      if (after !== before) plans.push({ path, before, after, proposals });
+      const proposals = fileFindings.map(f => ({...f.repair!,category:attachment(f)?"attachment" as const:f.link?"link" as const:"other" as const}));
+      const {after,applied}=applyTextRepairs(before,proposals);
+      if (after !== before) plans.push({ path, before, after, proposals:applied.reverse() });
     }
     if (!plans.length) {
       new Notice("Cairn found no note changes to apply. Nothing was charged.");
       return;
     }
-    new RepairPreviewModal(this.app, plans, (selected) => void diagnostics.guard("main.background_16", () => this.applyRepairPlans(selected)), this.settings).open();
+    this.openRepairReview(plans);
 
 } catch (diagnosticError13) { diagnostics?.failure?.("main.reviewRepairs", diagnosticError13); throw diagnosticError13; } finally { diagnosticEnd13(); }
 }
 
-  private async applyRepairPlans(plans: RepairPlan[]): Promise<void> {
+  async applyRepairPlans(plans: RepairPlan[],savedSelection?:CairnSettings["savedRepairReview"]): Promise<void> {
 const diagnosticEnd15 = diagnostics?.start?.("main.applyRepairPlans") ?? (() => {});
 try {
 
     if (this.reportIsStale()) { new Notice("Run a new scan before applying repairs."); return; }
     if (this.scanAbort) { new Notice("Wait for the current scan to finish before applying repairs."); return; }
-    if (this.repairApplying) {
-      new Notice("Cairn is already applying a repair batch.");
+    if (this.repairApplying || this.confirmingReceipts) {
+      new Notice("Cairn is finishing a repair or confirming its receipt. Try again in a moment.");
       return;
     }
     this.repairApplying = true;
@@ -525,7 +704,7 @@ try {
         const file = this.app.vault.getAbstractFileByPath(plan.path);
         if (!(file instanceof TFile)) { skipped.push(plan.path); continue; }
         const current = await this.app.vault.read(file);
-        if (current !== plan.before || current === plan.after) { skipped.push(plan.path); continue; }
+        if (plan.proposals.some(p=>p.destinationPath && !(this.app.vault.getAbstractFileByPath(p.destinationPath) instanceof TFile)) || current !== plan.before || current === plan.after) { skipped.push(plan.path); continue; }
         readyPlans.push(plan);
       }
       if (!hasWritableRepairPlans(readyPlans)) {
@@ -533,11 +712,12 @@ try {
         return;
       }
 
-      const journal: RepairJournal = { batchId: `cairn-${Date.now()}`, createdAt: new Date().toISOString(), entries: readyPlans.map((plan) => ({ path: plan.path, before: plan.before, after: plan.after })) };
+      const eventId=jobId();
+      const journal: RepairJournal = { batchId: eventId, createdAt: new Date().toISOString(), entries: readyPlans.map((plan) => ({ path: plan.path, before: plan.before, after: plan.after })) };
       const restoreJournal = await prepareRepairJournal(this.app.vault.adapter, this.journalPath(), JSON.stringify(journal));
       let reservation;
       try {
-        reservation = this.repairAuthorizations.get(plans) || await reserveRepairBatch(this,undefined,JSON.stringify(readyPlans.map(p=>p.before)),JSON.stringify(readyPlans),{files:readyPlans.length,edits:readyPlans.reduce((n,p)=>n+p.proposals.length,0)});
+        reservation = this.repairAuthorizations.get(plans) || await reserveRepairBatch(this,undefined,JSON.stringify(readyPlans.map(p=>p.before)),JSON.stringify(readyPlans),{files:readyPlans.length,edits:readyPlans.reduce((n,p)=>n+p.proposals.length,0)},eventId);
       } catch (error) {
 diagnostics.failure("main.caught_17", error);
         await restoreJournal();
@@ -545,9 +725,27 @@ diagnostics.failure("main.caught_17", error);
       }
       if (!reservation) {
         await restoreJournal();
+        await this.rememberReview(plans,new Set(plans.flatMap(p=>p.proposals)));
+        await this.refreshDashboard();
         return;
       }
 
+      const id=reservation.eventId || eventId;
+      if(this.settings.receipts?.some(r=>r.id===id)) {
+        await restoreJournal();await this.recoverReceipts();await this.refreshDashboard();
+        new Notice("This repair already has a receipt. Check its status before continuing.");return;
+      }
+      const receipt:Receipt={id,time:journal.createdAt,files:readyPlans.map(p=>({path:p.path,edits:p.proposals.length})),
+        skipped:[...skipped],failed:[],credits:nativeCost(this.manifest.id,{files:readyPlans.length,edits:readyPlans.reduce((n,p)=>n+p.proposals.length,0)}),
+        paid:reservation.source==="purchased",status:"pending",finished:false};
+      const adapter=this.app.vault.adapter;
+      try {
+        const payload=JSON.stringify({...journal,batchId:id});
+        await adapter.write(this.receiptPath(id),payload);
+        if(await adapter.read(this.receiptPath(id))!==payload)throw Error("Could not save the repair receipt.");
+        this.settings.receipts=[receipt,...(this.settings.receipts || []).filter(r=>r.id!==id)];
+        await this.saveData(this.settings);
+      } catch(error) {await reservation.rollback();await restoreJournal();throw error;}
       if(reservation.markWriting && !await reservation.markWriting(await Promise.all(readyPlans.map(async plan=>{ const diagnosticEnd16 = diagnostics?.start?.("main.background.16573") ?? (() => {}); try { return await (({path:plan.path,before:await digest(plan.before),after:await digest(plan.after)})); } catch (diagnosticError16) { diagnostics?.failure?.("main.background.16573", diagnosticError16); throw diagnosticError16; } finally { diagnosticEnd16(); } }))))return;
       const changed: string[] = [];
       const failed: string[] = [];
@@ -557,7 +755,7 @@ diagnostics.failure("main.caught_17", error);
           const file = this.app.vault.getAbstractFileByPath(plan.path);
           if (!(file instanceof TFile)) { skipped.push(plan.path); unwritten.push(plan.path); continue; }
           const current = await this.app.vault.read(file);
-          if (current !== plan.before) { skipped.push(plan.path); unwritten.push(plan.path); continue; }
+          if (current !== plan.before || plan.proposals.some(p=>p.destinationPath && !(this.app.vault.getAbstractFileByPath(p.destinationPath) instanceof TFile))) { skipped.push(plan.path); unwritten.push(plan.path); continue; }
           this.reportNeedsScan = true;
           this.comparisonDelta = null;
           await this.app.vault.process(file,latest=>{if(latest!==plan.before){unwritten.push(plan.path);throw new Error("The source changed. Your original preview is saved.");}return plan.after;});
@@ -568,6 +766,11 @@ diagnostics.failure("main.caught_18", error);
           failed.push(`${plan.path}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      const written=new Set(changed);
+      // Keep every candidate until uncertain writes can be checked against the journal.
+      if(!failed.length)receipt.files=receipt.files.filter(f=>written.has(f.path));
+      receipt.skipped=skipped;receipt.failed=failed;receipt.finished=!failed.length;
+      await this.saveData(this.settings);
       await reservation.completeWrites?.(unwritten);
       if (!changed.length) {
         await reservation.rollback();
@@ -576,11 +779,22 @@ diagnostics.failure("main.caught_18", error);
         const unchanged = await Promise.all(readyPlans.map(async plan => {
           try { return await this.app.vault.adapter.read(plan.path) === plan.before; } catch { return false; }
         }));
-        if (unchanged.every(Boolean)) await restoreJournal();
+        if (unchanged.every(Boolean)) { await restoreJournal(); await this.recoverReceipts(); }
       } else {
         const billingResult = await reservation.commit();
+        if(billingResult.kind==="committed")receipt.status="committed";
+        this.legacyUndo=false;
+        if(savedSelection===this.settings.savedRepairReview)delete this.settings.savedRepairReview;
+        this.offerFeedback(receipt);
+        if(this.settings.shareRepairCounts!==false) {
+          const counts={attachment:0,link:0,other:0};
+          for(const plan of readyPlans)if(written.has(plan.path))for(const edit of plan.proposals)counts[edit.category || "other"]++;
+          for(const [kind,count] of Object.entries(counts))if(count)void matomoFor(this)?.event("feature","completed","repair_"+kind,count);
+        }
         if (billingResult.kind === "pending") new Notice("Cairn repair applied. Billing is pending and will retry automatically.");
       }
+      await this.recoverReceipts();
+      await this.trimReceipts();
       new Notice(`Cairn repair complete: ${changed.length} changed, ${skipped.length} skipped, ${failed.length} failed. Rollback is available.`);
       await this.refreshDashboard();
     } catch (error) {
@@ -599,17 +813,22 @@ diagnostics.failure("main.caught_19", error);
     return `${this.manifest.dir || `.obsidian/plugins/${this.manifest.id}`}/repair-journal.json`;
   }
 
-  async rollbackLastRepair(): Promise<void> {
+  async rollbackLastRepair(receiptId?:string,onlyPath?:string): Promise<void> {
 const diagnosticEnd17 = diagnostics?.start?.("main.rollbackLastRepair") ?? (() => {});
 try {
 
-    if (this.repairApplying || this.scanAbort) { new Notice("Wait for the current scan, repair or rollback to finish."); return; }
+    if (this.repairApplying || this.confirmingReceipts || this.scanAbort) { new Notice("Wait for the current scan, repair or receipt to finish."); return; }
     this.repairApplying = true;
     try {
-      const journal = JSON.parse(await this.app.vault.adapter.read(this.journalPath())) as RepairJournal;
+      let journal = JSON.parse(await this.app.vault.adapter.read(receiptId?this.receiptPath(receiptId):this.journalPath())) as RepairJournal;
+      const receipt=this.settings.receipts?.find(r=>r.id===(receiptId || journal.batchId));
+      if(receiptId && !receipt){new Notice("This receipt has expired.");return;}
+      if(receipt && (receipt.status==="pending" || !receipt.finished)){new Notice("Undo is available once receipt recovery finishes.");return;}
+      if(receipt)journal={...journal,entries:journal.entries.filter(e=>receipt.files.some(f=>f.path===e.path && !f.undone))};
       const rolledBack: string[] = [];
       const skipped: string[] = [];
       for (const entry of journal.entries) {
+        if(onlyPath && entry.path!==onlyPath)continue;
         const file = this.app.vault.getAbstractFileByPath(entry.path);
         if (!(file instanceof TFile)) { skipped.push(entry.path); continue; }
         const current = await this.app.vault.read(file);
@@ -622,6 +841,8 @@ try {
         });
         if (await this.app.vault.read(file) !== entry.before) throw new Error("Rollback could not be verified. Recovery data is saved.");
         rolledBack.push(entry.path);
+        const saved=receipt?.files.find(f=>f.path===entry.path);
+        if(saved){saved.undone=true;await this.saveData(this.settings);}
       }
       new Notice(`Cairn rollback: ${rolledBack.length} restored, ${skipped.length} skipped to protect newer edits.`);
       await this.refreshDashboard();
@@ -699,12 +920,21 @@ class CairnView extends ItemView {
   private folderFilter = "";
   private stateFilter = "unresolved";
   private scanScope = "vault";
+  private aiCheck: ReportCheck | null = null;
+  private focusedIssues?: Set<string>;
+  private changeFilter:"all"|"added"|"open"="all";
+  private applyAiFilter(check: ReportCheck | null, ids?: Set<string>) {
+    this.changeFilter="all";this.aiCheck = check; this.focusedIssues = ids;
+    this.typeFilter = "all"; this.folderFilter = ""; this.severityFilter = "all"; this.stateFilter = "unresolved";
+    this.render();
+  }
   private filtersOpen = false;
   private suggestionsOpen = false;
 
   constructor(leaf: WorkspaceLeaf, plugin: CairnVaultLinterPlugin) {
     super(leaf);
     this.plugin = plugin;
+    this.changeFilter=plugin?.settings?.changeView || "all";
   }
 
   getViewType(): string { return VIEW_TYPE_CAIRN; }
@@ -720,6 +950,7 @@ const diagnosticAction20 = () => {
 });
 }
   onClose(): Promise<void> {
+    this.plugin.feedbackVisible=false;
 return diagnostics.guard("main.onClose_23", () => {
 const diagnosticAction21 = () => {
  return Promise.resolve();
@@ -786,8 +1017,14 @@ const diagnosticAction22 = () => {
       this.button(stale, "Rescan this report", () => void this.plugin.rescanReport(), true);
     }
     this.renderSummary(root);
+    this.renderCleanup(root);
+    if (this.aiCheck || this.focusedIssues) {
+      root.createEl("p",{text:this.aiCheck?.name || "Recommended findings"});
+      this.button(root,"Clear check",() => this.applyAiFilter(null));
+    }
+    this.plugin.ai?.reportActions(root,this.filteredFindings(),(check,ids) => this.applyAiFilter(check,ids));
     const recovery = root.createDiv({ cls: "cairn-recovery" });
-    this.button(recovery, "Undo last repair", () => void this.plugin.rollbackLastRepair());
+    if(this.plugin.legacyUndo || this.plugin.settings.receipts?.[0]?.files.some(f=>!f.undone))this.button(recovery, "Undo last repair", () => void this.plugin.rollbackLastRepair());
     if (this.plugin.lastFindings.length || this.plugin.lastErrors.length) this.renderResults(root);
     else {
       if (this.plugin.lastScan) this.renderExportButton(recovery);
@@ -799,6 +1036,62 @@ const diagnosticAction22 = () => {
 }; return diagnostics?.run ? diagnostics.run("main.render", diagnosticAction22) : diagnosticAction22();
 }
 
+
+  private renderCleanup(root:HTMLElement) {
+    const plugin=this.plugin, prefs=plugin.settings;
+    if(prefs.savedRepairReview?.length){
+      const row=root.createDiv({cls:"cairn-actions"});
+      action(row,"Resume saved repair",()=>plugin.resumeReview());
+      action(row,"Discard selection",()=>plugin.forgetReview());
+    }
+    if(plugin.scanChanges) {
+      const changes=plugin.scanChanges;
+      const row=root.createDiv({cls:"cairn-actions"});
+      const select=(value:"all"|"added"|"open",label:string)=>{
+        const b=action(row,label,async()=>{
+          this.aiCheck=null;this.focusedIssues=undefined;this.typeFilter="all";this.folderFilter="";this.severityFilter="all";this.stateFilter="unresolved";this.changeFilter=value;prefs.changeView=value;this.render();
+          await plugin.saveData(prefs);
+        });
+        b.setAttr("aria-pressed",String(this.changeFilter===value));
+      };
+      select("added","New ("+changes.added.size+")");select("open","Still open ("+changes.open.size+")");select("all","All issues");
+      if(changes.fixed.length){
+        const fixed=root.createEl("details");fixed.createEl("summary",{text:"Fixed ("+changes.fixed.length+")"});
+        fixed.ontoggle=()=>{if(!fixed.open || fixed.childElementCount>1)return;for(const f of changes.fixed)
+          fixed.createEl("p",{text:f.sourcePath+" · "+FINDING_LABELS[f.type]+(f.target?" · "+f.target:"")});};
+      }
+    }
+    if(prefs.plannedNotes?.length) {
+      const plans=root.createEl("details");plans.createEl("summary",{text:"Planned notes ("+prefs.plannedNotes.length+")"});
+      plans.ontoggle=()=>{
+        if(!plans.open||plans.childElementCount>1)return;
+        const mentions=new Map<string,Finding[]>();
+        for(const f of plugin.plannedFindings){const key=plannedNote(f)?.key;if(!key)continue;const group=mentions.get(key);if(group)group.push(f);else mentions.set(key,[f]);}
+        for(const plan of prefs.plannedNotes || []){
+          const group=plans.createEl("details");const matches=mentions.get(plan.key)||[];
+          group.createEl("summary",{text:plan.path+" · "+matches.length+" mentions in this report"});
+          for(const f of matches)action(group,f.sourcePath+" · line "+f.line,()=>plugin.openFinding(f));
+          action(group,"Move back to issues",()=>plugin.togglePlanned(plan.key));
+        }
+      };
+    }
+    const history=prefs.receipts || [];
+    if(history.length){
+      const last=history[0];
+      const details=root.createEl("details");details.createEl("summary",{text:!last.finished?"Repair in progress":"Last repair · "+last.files.reduce((n,f)=>n+f.edits,0)+" edits · "+last.credits+" credit"+(last.credits===1?"":"s")+(last.status==="pending"?" pending":last.status==="released"?" released":" used")+(last.skipped.length?" · "+last.skipped.length+" skipped":"")});
+      details.ontoggle=()=>{if(details.open && details.childElementCount===1)renderReceipt(details,plugin,last);};
+      if(history.length>1){
+        const older=root.createEl("details");older.createEl("summary",{text:"Earlier repairs ("+(history.length-1)+")"});
+        older.ontoggle=()=>{if(!older.open || older.childElementCount>1)return;
+          for(const r of history.slice(1)){
+            const d=older.createEl("details");d.createEl("summary",{text:new Date(r.time).toLocaleString()+" · "+r.files.length+" files"});
+            d.ontoggle=()=>{if(d.open && d.childElementCount===1)renderReceipt(d,plugin,r);};
+          }
+        };
+      }
+    }
+    if(plugin.showBuyerQuestion())renderFeedback(root,plugin);
+  }
   private renderSummary(root: HTMLElement): void {
 const diagnosticAction23 = () => {
 
@@ -852,6 +1145,7 @@ const diagnosticAction24 = () => {
       details.createEl("summary", { text: `${path} (${group.length})` });
       group.forEach((finding) => this.renderFinding(details, finding));
     });
+    if (!findings.length) root.createEl("p",{text:"No findings match this check or the active filters."});
     if (this.plugin.lastErrors.length) {
       const errors = root.createEl("details", { cls: "cairn-errors" });
       errors.createEl("summary", { text: `Unreadable or malformed files (${this.plugin.lastErrors.length})` });
@@ -875,7 +1169,7 @@ const diagnosticAction24 = () => {
   }
 
   private filteredFindings(): Finding[] {
-    return this.plugin.lastFindings.filter((finding) => (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (!this.folderFilter || (sourceFolder(finding.sourcePath) || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
+    return this.plugin.lastFindings.filter((finding) => (this.changeFilter==="all" || !this.plugin.scanChanges || this.plugin.scanChanges[this.changeFilter].has(finding.id)) && (!this.aiCheck || matchesCheck(finding,this.aiCheck)) && (!this.focusedIssues || this.focusedIssues.has(finding.id)) && (this.typeFilter === "all" || finding.type === this.typeFilter) && (this.severityFilter === "all" || finding.severity === this.severityFilter) && (!this.folderFilter || (sourceFolder(finding.sourcePath) || "/") === this.folderFilter) && (this.stateFilter === "all" || (this.stateFilter === "ignored" ? finding.ignored : !finding.ignored)));
   }
 
   private renderFinding(parent: HTMLElement, finding: Finding): void {
@@ -898,6 +1192,9 @@ const diagnosticAction25 = () => {
     const buttons = card.createDiv({ cls: "cairn-finding-actions" });
     this.button(buttons, "Open note", () => void this.plugin.openFinding(finding));
     if (this.hasRepair(finding) && !this.plugin.reportIsStale()) this.button(buttons, "Review repair", () => void diagnostics.guard("main.background_29", () => (this.plugin.reviewRepairs([finding]))), true);
+    if(plannedNote(finding) && !finding.ignored)this.button(buttons,"Mark as planned",()=>void this.plugin.togglePlanned(finding));
+    if(attachment(finding) && !finding.ignored && !this.plugin.reportIsStale())this.button(buttons,"Find replacement attachment",()=>new AttachmentPicker(this.plugin,finding).open());
+    this.plugin.ai?.findingActions(buttons,finding);
     if (finding.ignored) this.button(buttons, "Restore finding", () => void this.plugin.restoreFinding(finding));
     else this.button(buttons, "Ignore...", () => void diagnostics.guard("main.background_30", () => (this.plugin.ignoreFinding(finding))));
 
@@ -964,42 +1261,6 @@ return diagnostics.guard("main.control_34", () => { const diagnosticAction28 = (
 }
 }
 
-class RepairPreviewModal extends Modal {
-  constructor(app: App, private plans: RepairPlan[], private onApply: (plans: RepairPlan[]) => void, private settings: CairnSettings) { super(app); }
-  onOpen(): void {
-return diagnostics.guard("main.onOpen_36", () => {
-const diagnosticAction29 = () => {
-
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.createEl("h2", { text: "Review repairs" });
-    const edits = this.plans.reduce((total, plan) => total + plan.proposals.length, 0);
-    const credits = nativeCost("cairn-vault-linter", { files: this.plans.length, edits });
-    contentEl.createEl("p", { text: `${this.plans.length} file${this.plans.length === 1 ? "" : "s"}, ${edits} edit${edits === 1 ? "" : "s"}. Cost: ${credits} repair credit${credits === 1 ? "" : "s"}.` });
-    contentEl.createEl("p", { text: this.settings.billingAccountLinked
-      ? `Last updated balance: ${Math.max(0, 5 - this.settings.freeRepairBatchesUsed)} free, ${Math.max(0, this.settings.purchasedRepairBatches)} purchased. Free credits are used first. Availability is checked when you apply.`
-      : "Connect your account in Cairn settings before applying repairs. Scanning and review are free." });
-    const details = contentEl.createEl("details");
-    details.open = this.settings.reviewBeforeApply;
-    details.createEl("summary", { text: "Before and after changes" });
-    const preview = details.createEl("pre", { text: this.plans.map((plan) => `## ${plan.path}\n${diffPreview(plan.before, plan.after)}`).join("\n\n") });
-    preview.setAttr("aria-label", "Before and after repair preview");
-    preview.addClass("cairn-repair-preview");
-    const actions = contentEl.createDiv({ cls: "cairn-modal-actions" });
-    const cancel = actions.createEl("button", { text: "Cancel" });
-    cancel.onclick = diagnostics.wrap("main.dom_4", () => this.close());
-    const apply = actions.createEl("button", { text: `Apply for ${credits} credit${credits === 1 ? "" : "s"}` });
-    apply.disabled = !this.settings.billingAccountLinked;
-    apply.addClass("mod-cta");
-    contentEl.createEl("p", { text: "Canceling uses no credits. Recovery data is saved before changes. Undo is free and preserves newer edits." });
-    apply.onclick = diagnostics.wrap("main.dom_5", () => { if (apply.disabled) return; apply.disabled = true; this.close(); this.onApply(this.plans); });
-
-}; return diagnostics?.run ? diagnostics.run("main.onOpen", diagnosticAction29) : diagnosticAction29();
-
-});
-}
-}
-
 class ExportChoiceModal extends Modal {
   constructor(app: App, private onChoose: (format: "markdown" | "csv" | "json") => void) { super(app); }
   onOpen(): void {
@@ -1060,6 +1321,7 @@ this.plugin.support.addHelpSetting(containerEl);
 diagnosticStage34();
 
 this.plugin.support.addDebugSetting?.(containerEl);
+new Setting(containerEl).setName("Optional AI tools").setDesc("Choose which tools appear in your reports.").addButton(b => b.setButtonText("Choose AI tools").onClick(() => this.plugin.ai.configure()));
 
     const advanced = this.plugin.settings.settingsMode === "advanced";
     const diagnosticStage35 = diagnostics?.start?.("settings.render.settings_mode") ?? (() => {});
@@ -1080,6 +1342,17 @@ diagnosticStage36();
 
     const diagnosticStage37 = diagnostics?.start?.("settings.render.stage_2") ?? (() => {});
 containerEl.createEl("h2", { text: "Cairn Vault Linter" });
+if(advanced){
+  new Setting(containerEl).setName("Repair history").setDesc("Keep the most recent batches for individual file undo.").addDropdown(d=>d.addOptions({"5":"5 batches","10":"10 batches","25":"25 batches"}).setValue(String(this.plugin.settings.historyLimit ?? 10)).onChange(async v=>{
+    this.plugin.settings.historyLimit=Number(v);await this.plugin.trimReceipts();await this.plugin.refreshDashboard();
+  }));
+  new Setting(containerEl).setName("Optional buyer feedback").addToggle(t=>t.setValue(this.plugin.settings.showFeedback!==false).onChange(async v=>{
+    this.plugin.settings.showFeedback=v;await this.plugin.persistBillingSettings();await this.plugin.refreshDashboard();
+  }));
+  new Setting(containerEl).setName("Share repair counts").setDesc("Send only the repair category and number of verified edits.").addToggle(t=>t.setValue(this.plugin.settings.shareRepairCounts!==false).onChange(async v=>{
+    this.plugin.settings.shareRepairCounts=v;await this.plugin.persistBillingSettings();
+  }));
+}
 diagnosticStage37();
 
     const diagnosticStage38 = diagnostics?.start?.("settings.render.stage_3") ?? (() => {});
@@ -1087,11 +1360,11 @@ containerEl.createEl("p", { text: "All checks run locally. Resetting settings do
 diagnosticStage38();
 
     const diagnosticStage39 = diagnostics?.start?.("settings.render.review_repairs_before_applying") ?? (() => {});
-new Setting(containerEl).setName("Expand repair preview").setDesc("Show before and after text immediately. Every repair still asks you to confirm its credit cost.").addToggle((toggle) => toggle.setValue(this.plugin.settings.reviewBeforeApply).onChange(async (value) => {
+new Setting(containerEl).setName("Expand repair preview").setDesc("Show before and after text immediately. Every repair still asks you to confirm its credit cost.").addToggle((toggle) => toggle.setValue(this.plugin.settings.expandEditList ?? this.plugin.settings.reviewBeforeApply).onChange(async (value) => {
 return diagnostics.guard("main.control_42", async () => {
 const diagnosticEnd60 = diagnostics?.start?.("control.review_repairs_before_applying.onChange") ?? (() => {});
 try {
- this.plugin.settings.reviewBeforeApply = value; await this.plugin.saveData(this.plugin.settings);
+ this.plugin.settings.expandEditList=value; this.plugin.settings.reviewBeforeApply = value; await this.plugin.saveData(this.plugin.settings);
 } catch (diagnosticError60) { diagnostics?.failure?.("control.review_repairs_before_applying.onChange", diagnosticError60); throw diagnosticError60; } finally { diagnosticEnd60(); }
 
 });
@@ -1279,7 +1552,7 @@ if (advanced) new Setting(containerEl).setName("Reset Cairn settings").setDesc("
 return diagnostics.guard("main.control_57", async () => {
 const diagnosticEnd72 = diagnostics?.start?.("control.reset_cairn_settings.onClick") ?? (() => {});
 try {
- const billing = Object.fromEntries(Object.entries(this.plugin.settings).filter(([key]) => /^(?:billing|constance|freeRepair|purchasedRepair|pending|recovered)/.test(key))); this.plugin.settings = { ...mergeSettings(null), ...billing }; await this.plugin.refreshIgnoreRules(); this.display(); new Notice("Cairn settings reset.");
+ const billing = Object.fromEntries(Object.entries(this.plugin.settings).filter(([key]) => /^(?:billing|constance|freeRepair|purchasedRepair|pending|recovered)/.test(key))); this.plugin.settings = { ...mergeSettings(null), ...billing, receipts:this.plugin.settings.receipts, buyerFeedback:this.plugin.settings.buyerFeedback, operationJournal:(this.plugin.settings as any).operationJournal } as CairnSettings; await this.plugin.refreshIgnoreRules(); this.display(); new Notice("Cairn settings reset.");
 } catch (diagnosticError72) { diagnostics?.failure?.("control.reset_cairn_settings.onClick", diagnosticError72); throw diagnosticError72; } finally { diagnosticEnd72(); }
 
 });

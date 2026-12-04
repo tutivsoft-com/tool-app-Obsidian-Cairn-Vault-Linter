@@ -10,7 +10,7 @@ export type Journal = {protocol?:string;event_id:string;app_id:string;source_dig
 type State = {billingEmail:string;billingAccessToken:string;billingRefreshToken:string;
   billingAccountLinked:boolean;constanceDeviceId:string;operationJournal?:Journal[];pendingSpendEvents?:unknown[];pendingFreeUsageEvents?:unknown[]};
 export type NativeHost={app:App;settings:State;nativeWriting?:boolean;persistNative():Promise<void>;syncBalance?():Promise<void>};
-export interface NativeReservation {source:"free"|"purchased";markWriting(evidence?:WriteEvidence[]):Promise<boolean>;completeWrites?(unwrittenPaths:string[]):Promise<void>;commit():Promise<{kind:"committed"|"pending"}>;rollback():Promise<void>}
+export interface NativeReservation {eventId?:string;source:"free"|"purchased";markWriting(evidence?:WriteEvidence[]):Promise<boolean>;completeWrites?(unwrittenPaths:string[]):Promise<void>;commit():Promise<{kind:"committed"|"pending"}>;rollback():Promise<void>}
 export async function digest(value:string|ArrayBuffer):Promise<string>{
   const bytes=typeof value==="string"?new TextEncoder().encode(value):value;
   return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
@@ -115,7 +115,7 @@ export async function reserveNative(host:NativeHost,appId:string,eventId:string,
     if(!["reserved","committed"].includes(row.state)){retained.state=row.state;await host.persistNative();throw new Error("No conversion credit is available. Refresh your balance.");}
     if(!["writing","verified","committed"].includes(retained.state))retained.state=row.state;
     await host.persistNative();
-    const reservation:NativeReservation={source:row.paid_units?"purchased":"free",
+    const reservation:NativeReservation={eventId:retained.event_id,source:row.paid_units?"purchased":"free",
       markWriting:async evidence=>{
         if(retained.state==="committed"&&retained.evidence?.length)return false;
         if(retained.state!=="reserved")throw new Error("The conversion reservation is no longer writable.");

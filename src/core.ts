@@ -468,6 +468,7 @@ diagnostics.failure("core.caught_1", error);
           if (line.includes("](") && !line.includes(")")) findings.push(malformedLinkFinding(note.file.path, note.content, index + 1, line.trim(), "This Markdown link is not closed before the end of the line."));
         });
       }
+      const issueIds = new Set<string>();
       const seenLinks = new Map<string, ParsedLink[]>();
       const duplicateIds = new Set<string>();
       note.outgoing.forEach((link) => {
@@ -481,6 +482,7 @@ diagnostics.failure("core.caught_1", error);
         }
         const resolution = linkTargets.get(link);
         const targetNote = resolution ? byPath.get(normalizePath(resolution.path)) : undefined;
+        const firstLinkIssue = findings.length;
         if (!resolution) {
           if (link.embed && settings.checks["broken-embed"]) findings.push(makeFinding("broken-embed", "high", note.file.path, link.line, link.section, link.target, "This embedded note or local attachment does not exist in the vault.", false, context));
           else if (link.kind === "wiki" && /\s/.test(link.path) && settings.checks["missing-alias"]) findings.push(makeFinding("missing-alias", "medium", note.file.path, link.line, link.section, link.target, "No note exposes this text as an alias, and no matching note path was found.", false, context));
@@ -494,6 +496,13 @@ diagnostics.failure("core.caught_1", error);
             const exists = targetNote?.headings.some((heading) => heading.id === fragment || normalizeText(heading.text) === fragment);
             if (!exists && settings.checks["missing-heading"]) findings.push(makeFinding("missing-heading", "medium", note.file.path, link.line, link.section, link.target, `Heading #${link.fragment} does not exist in the target note.`, false, context));
           }
+        }
+        for (const issue of findings.slice(firstLinkIssue)) {
+          issue.link = { start: link.start, raw: link.raw, path: link.path, suffix: link.target.slice(link.path.length),
+            markdown: link.kind === "markdown", destination: resolution?.path };
+          // Distinguish even identical links appearing twice on one line.
+          if (issueIds.has(issue.id)) issue.id += "|offset:" + link.start;
+          issueIds.add(issue.id);
         }
         const resolvedPath = resolution?.path ?? link.path;
         const canonical = `${link.embed}|${resolvedPath}|${link.fragmentKind}|${normalizeText(link.fragment)}`;

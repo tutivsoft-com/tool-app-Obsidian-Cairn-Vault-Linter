@@ -2,6 +2,10 @@
 
 Inspect vault hygiene and apply supported repairs with recovery records.
 
+## Preparing version 3.4.88
+
+Adds optional AI review tools, selectable repairs, repair recovery and scan comparisons. Local build and tests passed. Community publication is pending.
+
 ## Use
 
 Install or update the plugin through Obsidian Community plugins, enable it, and open its settings. Open the report and choose a vault, note, folder or changed-note scan. Existing preferences and local recovery records are retained.
@@ -16,11 +20,11 @@ New purchases use Paddle and USD. Existing historical purchases retain their ori
 
 ## Privacy and recovery
 
-Account requests send authentication and billing information to Constance. Passwords are not saved. Session credentials and recovery state are kept in local plugin settings. Billing requests do not contain note or image contents. The main processing workflow stays local. Basic app usage events use the existing analytics service without note contents. The local diagnostic buffer is separate from automatic startup and plugin error reports sent to Datadog. Reports include the plugin version, platform, error details and recent action names. Credentials are redacted; details from a failed operation can include file paths or content.
+Account requests send authentication and billing information to Constance. Passwords are not saved. Session credentials and recovery state are kept in local plugin settings. Billing requests do not contain note or image contents. Scans and deterministic repairs stay local. Seven optional AI review tools send relevant paths, short excerpts or report details to OpenRouter only when requested, using the shared app connection. Basic app usage events use the existing analytics service without note contents. The local diagnostic buffer is separate from automatic startup and plugin error reports sent to Datadog. Reports include the plugin version, platform, error details and recent action names. Credentials are redacted; details from a failed operation can include file paths or content.
 
 Uncertain older billing records are retained and are never replayed as new v2 charges. Connect the original account and contact support if an earlier operation needs recovery.
 
-## Release 3.4.82
+## Earlier release 3.4.82
 
 Improves scan and report controls, resolves attachment links more reliably, and recovers incremental scans after interruptions. [Release on GitHub](https://github.com/tutivsoft-com/tool-app-Obsidian-Cairn-Vault-Linter/releases/tag/3.4.82).
 

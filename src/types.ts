@@ -1,3 +1,6 @@
+import type { Baseline, PlannedNote, Receipt, SavedPlan } from "./cleanup";
+import type { AiPreferences } from "./ai-options";
+
 export type Severity = "high" | "medium" | "low" | "info";
 
 export type FindingType =
@@ -18,6 +21,17 @@ export interface RuleSettings {
 }
 
 export interface CairnSettings {
+  ai: AiPreferences;
+  plannedNotes?: PlannedNote[];
+  expandEditList?:boolean;
+  changeView?:"all"|"added"|"open";
+  scanBaselines?: Baseline[];
+  receipts?: Receipt[];
+  historyLimit?: number;
+  savedRepairReview?: SavedPlan[];
+  buyerFeedback?: "available" | "shown" | "answered" | "dismissed";
+  showFeedback?: boolean;
+  shareRepairCounts?: boolean;
   settingsMode: "simple" | "advanced";
   debugLogging?: boolean;
   checks: RuleSettings;
@@ -81,6 +95,7 @@ export interface Finding {
   ignored?: boolean;
   ignoredReason?: string;
   repair?: RepairProposal;
+  link?: { start: number; raw: string; path: string; suffix: string; markdown: boolean; destination?: string };
 }
 
 export interface RepairProposal {
@@ -89,6 +104,8 @@ export interface RepairProposal {
   after: string;
   start: number;
   end: number;
+  destinationPath?: string;
+  category?: "attachment" | "link" | "other";
 }
 
 export interface ScanError {
@@ -146,6 +163,7 @@ export const DEFAULT_CHECKS: RuleSettings = {
 };
 
 export const DEFAULT_SETTINGS: CairnSettings = {
+  ai: { enabled: {}, model: "openai/gpt-4.1-mini", checks: [], choices: {} },
   settingsMode: "simple",
   debugLogging: false,
   checks: { ...DEFAULT_CHECKS },

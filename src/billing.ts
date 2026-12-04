@@ -262,6 +262,7 @@ try {
 export type RepairCommitResult = { kind: "committed" } | { kind: "pending" } | { kind: "insufficient" };
 
 export interface RepairReservation {
+  eventId?:string;
   source: "free" | "purchased";
   markWriting?(evidence?:import("./native-operations").WriteEvidence[]): Promise<boolean>;
   completeWrites?(unwrittenPaths:string[]): Promise<void>;
