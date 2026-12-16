@@ -163,7 +163,7 @@ export const DEFAULT_CHECKS: RuleSettings = {
 };
 
 export const DEFAULT_SETTINGS: CairnSettings = {
-  ai: { enabled: {}, model: "openai/gpt-4.1-mini", checks: [], choices: {} },
+  ai: { enabled: {}, model: "~openai/gpt-luna-latest", checks: [], choices: {} },
   settingsMode: "simple",
   debugLogging: false,
   checks: { ...DEFAULT_CHECKS },

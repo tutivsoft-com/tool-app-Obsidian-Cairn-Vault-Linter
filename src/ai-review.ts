@@ -91,12 +91,13 @@ export class AiReview {
       const inputs = Object.entries(aiTools).map(([key,label]) => ({key:key as AiTool,input:toggle(root,label,!!prefs.enabled[key as AiTool])}));
       const advanced = root.createEl("details");
       advanced.createEl("summary",{text:"More options"});
-      const model = field(advanced,"OpenRouter model",prefs.model);
+      const model = field(advanced,"OpenRouter model",defaultModel);
+      model.readOnly = true;
       const forgetChoices = Object.keys(prefs.choices).length ? toggle(advanced,"Forget remembered link destinations",false) : null;
       const removeChecks = prefs.checks.map(c => ({c,input:toggle(advanced,"Remove saved check: "+c.name,false)}));
       button(root,"Save options",async () => {
         const enabled = Object.fromEntries(inputs.map(x => [x.key,x.input.checked]));
-        prefs.enabled = enabled; prefs.model = model.value.trim() || defaultModel;
+        prefs.enabled = enabled; prefs.model = defaultModel;
         if (forgetChoices?.checked) prefs.choices = {};
         prefs.checks = prefs.checks.filter(c => !removeChecks.some(x => x.input.checked && x.c === c));
         await this.save(); modal.close();

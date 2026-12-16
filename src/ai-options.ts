@@ -12,7 +12,7 @@ export const aiTools = {
   priority: "Where should I start?"
 } as const;
 export type AiTool = keyof typeof aiTools;
-export const defaultModel = "openai/gpt-4.1-mini";
+export const defaultModel = "~openai/gpt-luna-latest";
 export interface ReportCheck {
   name: string;
   types: FindingType[];
@@ -29,7 +29,7 @@ export interface AiPreferences {
 export function aiPreferences(saved?: Partial<AiPreferences>): AiPreferences {
   return {
     enabled: Object.fromEntries(Object.keys(aiTools).map(key => [key, saved?.enabled?.[key as AiTool] === true])),
-    model: saved?.model?.trim() || defaultModel,
+    model: defaultModel,
     checks: Array.isArray(saved?.checks) ? saved.checks.filter(check => check && typeof check.name === "string" &&
       [check.types, check.severity, check.include, check.exclude].every(list => Array.isArray(list) && list.every(item => typeof item === "string"))) : [],
     choices: { ...saved?.choices }
@@ -56,7 +56,8 @@ export class AiClient {
   private cache = new Map<string, Record<string, unknown>>();
   constructor(private preferences: () => AiPreferences) {}
   async ask(tool: AiTool, instruction: string, data: unknown): Promise<Record<string, unknown>> {
-    const { enabled, model } = this.preferences();
+    const { enabled } = this.preferences();
+    const model = defaultModel;
     if (!enabled[tool]) throw Error("Enable this tool in AI options first.");
     const input = JSON.stringify(data);
     if (input.length > 48000) throw Error("Choose a smaller set of notes for this request.");

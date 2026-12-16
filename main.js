@@ -3273,7 +3273,7 @@ var DEFAULT_CHECKS = {
   "malformed-link": true
 };
 var DEFAULT_SETTINGS = {
-  ai: { enabled: {}, model: "openai/gpt-4.1-mini", checks: [], choices: {} },
+  ai: { enabled: {}, model: "~openai/gpt-luna-latest", checks: [], choices: {} },
   settingsMode: "simple",
   debugLogging: false,
   checks: { ...DEFAULT_CHECKS },
@@ -3317,7 +3317,7 @@ var aiTools = {
   check: "Describe a check",
   priority: "Where should I start?"
 };
-var defaultModel = "openai/gpt-4.1-mini";
+var defaultModel = "~openai/gpt-luna-latest";
 function aiPreferences(saved) {
   var _a;
   return {
@@ -3325,7 +3325,7 @@ function aiPreferences(saved) {
       var _a2;
       return [key, ((_a2 = saved == null ? void 0 : saved.enabled) == null ? void 0 : _a2[key]) === true];
     })),
-    model: ((_a = saved == null ? void 0 : saved.model) == null ? void 0 : _a.trim()) || defaultModel,
+    model: defaultModel,
     checks: Array.isArray(saved == null ? void 0 : saved.checks) ? saved.checks.filter((check) => check && typeof check.name === "string" && [check.types, check.severity, check.include, check.exclude].every((list) => Array.isArray(list) && list.every((item) => typeof item === "string"))) : [],
     choices: { ...saved == null ? void 0 : saved.choices }
   };
@@ -3356,7 +3356,8 @@ var AiClient = class {
     __publicField(this, "cache", /* @__PURE__ */ new Map());
   }
   async ask(tool, instruction, data) {
-    const { enabled: enabled2, model } = this.preferences();
+    const { enabled: enabled2 } = this.preferences();
+    const model = defaultModel;
     if (!enabled2[tool]) throw Error("Enable this tool in AI options first.");
     const input = JSON.stringify(data);
     if (input.length > 48e3) throw Error("Choose a smaller set of notes for this request.");
@@ -3551,13 +3552,14 @@ var AiReview = class {
       const inputs = Object.entries(aiTools).map(([key, label2]) => ({ key, input: toggle(root, label2, !!prefs.enabled[key]) }));
       const advanced = root.createEl("details");
       advanced.createEl("summary", { text: "More options" });
-      const model = field(advanced, "OpenRouter model", prefs.model);
+      const model = field(advanced, "OpenRouter model", defaultModel);
+  model.readOnly = true;
       const forgetChoices = Object.keys(prefs.choices).length ? toggle(advanced, "Forget remembered link destinations", false) : null;
       const removeChecks = prefs.checks.map((c) => ({ c, input: toggle(advanced, "Remove saved check: " + c.name, false) }));
       button(root, "Save options", async () => {
         const enabled2 = Object.fromEntries(inputs.map((x) => [x.key, x.input.checked]));
         prefs.enabled = enabled2;
-        prefs.model = model.value.trim() || defaultModel;
+        prefs.model = defaultModel;
         if (forgetChoices == null ? void 0 : forgetChoices.checked) prefs.choices = {};
         prefs.checks = prefs.checks.filter((c) => !removeChecks.some((x) => x.input.checked && x.c === c));
         await this.save();
